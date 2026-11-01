@@ -19,8 +19,6 @@ async def post_video(request: VideoRequest):
 
     metadata = await extraction_service.extract(request.url)
 
-    logger.info(f'TITLE: {metadata.title}')
-    logger.info(f'DESCRIPTION: {metadata.description}')
-    logger.info(f'IMAGE URL: {metadata.image_url}')
+    print(metadata)
 
     return { 'message' : 'WOO we got a recipe' }

@@ -1,9 +1,12 @@
 import logging
 
+from dotenv import load_dotenv
 from fastapi import FastAPI
 
 from app.extraction.routes import router
 
+
+load_dotenv()
 
 logger = logging.getLogger("uvicorn.error")
 

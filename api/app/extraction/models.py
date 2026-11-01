@@ -14,5 +14,3 @@ class VideoMetadata(BaseModel):
 
 class VideoRequest(BaseModel):
     url: HttpUrl
-
-

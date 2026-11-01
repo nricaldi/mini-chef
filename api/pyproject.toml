@@ -8,5 +8,7 @@ dependencies = [
     "beautifulsoup4>=4.15.0",
     "fastapi[standard]>=0.143.0",
     "lxml>=6.1.3",
+    "python-dotenv>=1.2.4",
     "requests>=2.34.2",
+    "typesafe-sdk>=0.7.5",
 ]
