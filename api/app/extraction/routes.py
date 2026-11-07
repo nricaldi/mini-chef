@@ -17,8 +17,7 @@ async def post_video(request: VideoRequest):
 
     extraction_service = ExtractionService()
 
-    metadata = await extraction_service.extract(request.url)
-
-    print(metadata)
+    recipe = await extraction_service.extract(request.url)
+    print(recipe)
 
     return { 'message' : 'WOO we got a recipe' }

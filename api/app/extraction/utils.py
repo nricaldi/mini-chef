@@ -1,11 +1,11 @@
 from typesafe_sdk import Noul, TypeSafeClient, Noul
 
 
-def is_this_a_recipe(recipe_name: str, recipe_description: str):
+def validate_metadata(title: str, description: str):
 
     state = f'''
-        TITLE: {recipe_name}\n
-        DESCRIPTIONS: {recipe_description}
+        TITLE: {title}\n
+        DESCRIPTION: {description}
     '''
 
     with TypeSafeClient(model='jev-latest') as client:
@@ -14,7 +14,7 @@ def is_this_a_recipe(recipe_name: str, recipe_description: str):
             'is_this_enough': Noul(instructions='Is this a title and description enough to extract a recipe?')
         })
 
-    print(f'Is this a recipe: {response.answers['is_this_a_recipe']}')
-    print(f'Is this enough: {response.answers['is_this_enough']}')
-
-    return
+    return {
+        'is_recipe': response.answers['is_this_a_recipe'],
+        'is_complete': response.answers['is_this_enough']
+    }
