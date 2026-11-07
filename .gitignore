@@ -19,3 +19,4 @@ wheels/
 *.xcuserstate
 xcuserdata/
 DerivedData/
+*.xcconfig

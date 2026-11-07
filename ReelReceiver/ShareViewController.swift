@@ -86,7 +86,8 @@ class ShareViewController: SLComposeServiceViewController {
     private func postUrl(url: URL) {
         print("Hello from postUrl")
         // Might need to wrap url string in URL(string: value!)
-        var request = URLRequest(url: URL(string: "https://mini-chef.fastapicloud.dev/process-video")!)
+        let apiUrl = ""
+        var request = URLRequest(url: URL(string: "\(apiUrl)/process-video")!)
         request.httpMethod = "POST"
 
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
