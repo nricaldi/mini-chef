@@ -1,0 +1,161 @@
+"""Sequential background worker processing ingestion jobs with concurrency=1."""
+
+import asyncio
+import logging
+from collections.abc import Callable
+
+from engine.adapters.router import AdapterRouter
+from engine.db import Database
+from engine.extractors.base import UnusableContentError
+from engine.extractors.registry import ExtractorRegistry
+from engine.extractors.validation import compute_recipe_status, is_usable_recipe
+from engine.models import JobStage
+
+logger = logging.getLogger(__name__)
+
+StageTransitionHook = Callable[[str, JobStage], None]
+
+
+class JobWorker:
+    """Single-concurrency async queue executing ingestion jobs sequentially."""
+
+    def __init__(
+        self,
+        db: Database,
+        adapter_router: AdapterRouter,
+        extractor_registry: ExtractorRegistry,
+        *,
+        on_stage_transition: StageTransitionHook | None = None,
+    ) -> None:
+        self.db = db
+        self.adapter_router = adapter_router
+        self.extractor_registry = extractor_registry
+        self._on_stage_transition = on_stage_transition
+        self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._enqueued: set[str] = set()
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        """Recover pending or interrupted jobs and start the sequential worker task."""
+        if self._task is not None and not self._task.done():
+            return
+
+        incomplete = self.db.list_incomplete_jobs()
+        for job in incomplete:
+            if job.status == "running":
+                self.db.update_job(
+                    job.id,
+                    status="queued",
+                    stage="queued",
+                    error_message=None,
+                )
+            await self.enqueue(job.id)
+
+        self._task = asyncio.create_task(self._run_loop(), name="engine-job-worker")
+
+    async def stop(self) -> None:
+        """Stop the worker loop cleanly."""
+        if self._task is None:
+            return
+        self._task.cancel()
+        try:
+            await self._task
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._task = None
+
+    async def enqueue(self, job_id: str) -> None:
+        """Enqueue a job ID if it is not already queued or actively running."""
+        if job_id in self._enqueued:
+            return
+        self._enqueued.add(job_id)
+        await self._queue.put(job_id)
+
+    async def _run_loop(self) -> None:
+        while True:
+            job_id = await self._queue.get()
+            try:
+                await self._process_job(job_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Unhandled error while processing job %s", job_id)
+            finally:
+                self._enqueued.discard(job_id)
+                self._queue.task_done()
+
+    def _record_stage(self, job_id: str, stage: JobStage, *, status: str | None = None) -> None:
+        kwargs: dict[str, object] = {"stage": stage}
+        if status is not None:
+            kwargs["status"] = status
+        self.db.update_job(job_id, **kwargs)
+        if self._on_stage_transition is not None:
+            self._on_stage_transition(job_id, stage)
+
+    async def _process_job(self, job_id: str) -> None:
+        job = self.db.get_job(job_id)
+        if job is None:
+            return
+        if job.status not in {"queued", "running"}:
+            return
+
+        try:
+            canonical_source, adapter = self.adapter_router.resolve(job.source_url)
+            self.db.update_job(
+                job_id,
+                canonical_source_id=canonical_source.canonical_source_id,
+                status="running",
+                error_message=None,
+            )
+
+            evidence = self.db.get_evidence_by_canonical_source_id(
+                canonical_source.canonical_source_id
+            )
+            if evidence is None:
+                async def on_stage(stage: JobStage) -> None:
+                    self._record_stage(job_id, stage)
+
+                fetched = await adapter.extract_evidence(canonical_source, on_stage)
+                evidence = self.db.upsert_evidence(fetched)
+
+            self._record_stage(job_id, "extracting")
+            extractor = self.extractor_registry.get(job.target_type)
+            payload = await extractor.extract(evidence)
+
+            usable, reasons = is_usable_recipe(payload)
+            if not usable:
+                raise UnusableContentError(
+                    "Extracted recipe is not usable: " + "; ".join(reasons)
+                )
+
+            item_status = compute_recipe_status(payload)
+            item = self.db.create_item(
+                evidence_id=evidence.id,
+                item_type=job.target_type,
+                payload=payload,
+                status=item_status,
+                created_by=job.created_by,
+            )
+            self.db.update_job(
+                job_id,
+                status="succeeded",
+                stage="done",
+                item_id=item.id,
+                error_message=None,
+            )
+            if self._on_stage_transition is not None:
+                self._on_stage_transition(job_id, "done")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            message = str(exc).strip() or exc.__class__.__name__
+            logger.warning("Job %s failed: %s", job_id, message)
+            self.db.update_job(
+                job_id,
+                status="failed",
+                stage="failed",
+                error_message=message,
+            )
+            if self._on_stage_transition is not None:
+                self._on_stage_transition(job_id, "failed")

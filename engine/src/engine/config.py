@@ -1,0 +1,55 @@
+"""Environment-backed configuration for the Mini Chef ingestion engine."""
+
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime settings loaded from environment variables and optional .env file."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    llm_base_url: str = "http://localhost:11434"
+    llm_model: str = "gemma4:e4b"
+    llm_api_key: str = ""
+    api_keys: str = "nico:dev-nico-key,gf:dev-gf-key"
+    data_dir: Path = Path("./data")
+    mock_extraction: bool = True
+    static_dir: str = ""
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "engine.db"
+
+    @property
+    def static_dir_path(self) -> Path | None:
+        raw = self.static_dir.strip()
+        if not raw:
+            return None
+        return Path(raw).resolve()
+
+    @property
+    def api_keys_map(self) -> dict[str, str]:
+        """Parse comma-separated `username:key` pairs into `{key: username}`."""
+        mapping: dict[str, str] = {}
+        for entry in self.api_keys.split(","):
+            entry = entry.strip()
+            if not entry or ":" not in entry:
+                continue
+            username, key = entry.split(":", 1)
+            username = username.strip()
+            key = key.strip()
+            if not username or not key:
+                continue
+            mapping[key] = username
+        return mapping
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
