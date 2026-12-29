@@ -1,5 +1,6 @@
 """SQLite + FTS5 persistence layer for evidence, items, revisions, and jobs."""
 
+import re
 import sqlite3
 import threading
 import unicodedata
@@ -23,7 +24,13 @@ from engine.models import (
 )
 
 _UNSET: Any = object()
-_SCHEMA_VERSION = 2
+_FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_ITEM_DETAIL_SQL = """
+    SELECT i.*, e.source_url, e.thumbnail_url
+    FROM items i
+    JOIN evidence e ON e.id = i.evidence_id
+    WHERE i.id = ?
+"""
 
 
 def utc_now_iso() -> str:
@@ -53,21 +60,7 @@ def build_search_text(payload: RecipePayload) -> str:
 
 def build_fts_query(raw_query: str) -> str | None:
     """Tokenize user input into a safe FTS5 prefix-match query string."""
-    normalized = unicodedata.normalize("NFC", raw_query)
-    tokens: list[str] = []
-    current: list[str] = []
-    for ch in normalized:
-        if ch.isalnum() or unicodedata.category(ch) in ("Mn", "Mc"):
-            current.append(ch)
-        elif current:
-            token = "".join(current)
-            if any(c.isalnum() for c in token):
-                tokens.append(token)
-            current = []
-    if current:
-        token = "".join(current)
-        if any(c.isalnum() for c in token):
-            tokens.append(token)
+    tokens = _FTS_TOKEN_RE.findall(unicodedata.normalize("NFC", raw_query))
     if not tokens:
         return None
     return " ".join(f'"{token}"*' for token in tokens)
@@ -235,105 +228,33 @@ class Database:
                     );
                     """
                 )
-                self._migrate_evidence_table_if_needed(conn)
-                self._rebuild_fts_if_needed(conn)
 
-    def _rebuild_fts_if_needed(self, conn: sqlite3.Connection) -> None:
-        version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
-        if version >= _SCHEMA_VERSION:
-            return
-        rows = conn.execute(
-            "SELECT id, title, summary, payload_json FROM items"
-        ).fetchall()
-        conn.execute("DELETE FROM items_fts;")
-        for row in rows:
-            payload = RecipePayload.model_validate_json(row["payload_json"])
-            search_text = build_search_text(payload)
-            conn.execute(
-                """
-                INSERT INTO items_fts (item_id, title, summary, search_text)
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    row["id"],
-                    unicodedata.normalize("NFC", row["title"]),
-                    unicodedata.normalize("NFC", row["summary"]),
-                    unicodedata.normalize("NFC", search_text),
-                ),
-            )
-        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION};")
+    def _fetch_item_detail(self, conn: sqlite3.Connection, item_id: str) -> ItemDetail | None:
+        row = conn.execute(_ITEM_DETAIL_SQL, (item_id,)).fetchone()
+        return _row_to_item_detail(row) if row else None
 
-    def _migrate_evidence_table_if_needed(self, conn: sqlite3.Connection) -> None:
-        columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(evidence)").fetchall()
-        }
-        if "extraction_mode" in columns:
-            return
-
-        if conn.in_transaction:
-            conn.commit()
-
-        conn.execute("PRAGMA foreign_keys=OFF;")
-        conn.execute("PRAGMA legacy_alter_table=ON;")
-        try:
-            conn.execute("BEGIN;")
-            conn.execute(
-                """
-                CREATE TABLE evidence_new (
-                    id TEXT PRIMARY KEY,
-                    canonical_source_id TEXT NOT NULL,
-                    platform TEXT NOT NULL,
-                    extraction_mode TEXT NOT NULL DEFAULT 'real',
-                    source_url TEXT NOT NULL,
-                    title TEXT NOT NULL DEFAULT '',
-                    description TEXT NOT NULL DEFAULT '',
-                    transcript TEXT NOT NULL DEFAULT '',
-                    ocr_text TEXT NOT NULL DEFAULT '',
-                    thumbnail_url TEXT,
-                    created_at TEXT NOT NULL,
-                    UNIQUE(canonical_source_id, extraction_mode)
-                );
-                """
-            )
-            conn.execute(
-                """
-                INSERT INTO evidence_new (
-                    id, canonical_source_id, platform, extraction_mode,
-                    source_url, title, description, transcript, ocr_text,
-                    thumbnail_url, created_at
-                )
-                SELECT
-                    id,
-                    canonical_source_id,
-                    platform,
-                    CASE
-                        WHEN thumbnail_url LIKE 'https://cdn.example.com/mock/%' THEN 'mock'
-                        ELSE 'real'
-                    END,
-                    source_url,
-                    title,
-                    description,
-                    transcript,
-                    ocr_text,
-                    thumbnail_url,
-                    created_at
-                FROM evidence;
-                """
-            )
-            conn.execute("DROP TABLE evidence;")
-            conn.execute("ALTER TABLE evidence_new RENAME TO evidence;")
-            conn.execute("COMMIT;")
-        except Exception:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK;")
-            raise
-        finally:
-            conn.execute("PRAGMA legacy_alter_table=OFF;")
-            conn.execute("PRAGMA foreign_keys=ON;")
-
-        fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
-        if fk_violations:
-            raise RuntimeError(f"Foreign key violations after evidence migration: {fk_violations}")
+    def _sync_fts(
+        self,
+        conn: sqlite3.Connection,
+        item_id: str,
+        payload: RecipePayload,
+        *,
+        replace: bool = False,
+    ) -> None:
+        if replace:
+            conn.execute("DELETE FROM items_fts WHERE item_id = ?", (item_id,))
+        conn.execute(
+            """
+            INSERT INTO items_fts (item_id, title, summary, search_text)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                item_id,
+                unicodedata.normalize("NFC", payload.title),
+                unicodedata.normalize("NFC", payload.summary),
+                unicodedata.normalize("NFC", build_search_text(payload)),
+            ),
+        )
 
     def get_evidence_by_canonical_source_id(
         self,
@@ -350,12 +271,6 @@ class Database:
 
     def upsert_evidence(self, record: EvidenceRecord) -> EvidenceRecord:
         with self._lock, self._connect() as conn:
-            existing = conn.execute(
-                "SELECT * FROM evidence WHERE canonical_source_id = ? AND extraction_mode = ?",
-                (record.canonical_source_id, record.extraction_mode),
-            ).fetchone()
-            if existing:
-                return _row_to_evidence(existing)
             try:
                 conn.execute(
                     """
@@ -394,18 +309,6 @@ class Database:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return _row_to_job(row) if row else None
 
-    def get_job_by_idempotency_key(
-        self,
-        created_by: str,
-        idempotency_key: str,
-    ) -> JobResponse | None:
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM jobs WHERE created_by = ? AND idempotency_key = ?",
-                (created_by, idempotency_key),
-            ).fetchone()
-            return _row_to_job(row) if row else None
-
     def create_job(
         self,
         *,
@@ -421,13 +324,6 @@ class Database:
         now = utc_now_iso()
         job_id = str(uuid.uuid4())
         with self._lock, self._connect() as conn:
-            if idempotency_key is not None:
-                existing = conn.execute(
-                    "SELECT * FROM jobs WHERE created_by = ? AND idempotency_key = ?",
-                    (created_by, idempotency_key),
-                ).fetchone()
-                if existing:
-                    return _row_to_job(existing), False
             try:
                 conn.execute(
                     """
@@ -539,7 +435,6 @@ class Database:
         item_id = str(uuid.uuid4())
         revision_id = str(uuid.uuid4())
         payload_json = payload.model_dump_json()
-        search_text = build_search_text(payload)
         conn.execute(
             """
             INSERT INTO items (
@@ -578,18 +473,7 @@ class Database:
                 now,
             ),
         )
-        conn.execute(
-            """
-            INSERT INTO items_fts (item_id, title, summary, search_text)
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                item_id,
-                unicodedata.normalize("NFC", payload.title),
-                unicodedata.normalize("NFC", payload.summary),
-                unicodedata.normalize("NFC", search_text),
-            ),
-        )
+        self._sync_fts(conn, item_id, payload)
         return item_id
 
     def create_item(
@@ -612,16 +496,9 @@ class Database:
                 created_by=created_by,
                 now=now,
             )
-            row = conn.execute(
-                """
-                SELECT i.*, e.source_url, e.thumbnail_url
-                FROM items i
-                JOIN evidence e ON e.id = i.evidence_id
-                WHERE i.id = ?
-                """,
-                (item_id,),
-            ).fetchone()
-            return _row_to_item_detail(row)
+            detail = self._fetch_item_detail(conn, item_id)
+            assert detail is not None
+            return detail
 
     def complete_job_with_item(
         self,
@@ -655,29 +532,13 @@ class Database:
             )
             if cursor.rowcount != 1:
                 raise LookupError(f"Job '{job_id}' not found")
-            row = conn.execute(
-                """
-                SELECT i.*, e.source_url, e.thumbnail_url
-                FROM items i
-                JOIN evidence e ON e.id = i.evidence_id
-                WHERE i.id = ?
-                """,
-                (item_id,),
-            ).fetchone()
-            return _row_to_item_detail(row)
+            detail = self._fetch_item_detail(conn, item_id)
+            assert detail is not None
+            return detail
 
     def get_item(self, item_id: str) -> ItemDetail | None:
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT i.*, e.source_url, e.thumbnail_url
-                FROM items i
-                JOIN evidence e ON e.id = i.evidence_id
-                WHERE i.id = ?
-                """,
-                (item_id,),
-            ).fetchone()
-            return _row_to_item_detail(row) if row else None
+            return self._fetch_item_detail(conn, item_id)
 
     def list_items(
         self,
@@ -725,7 +586,6 @@ class Database:
         now = utc_now_iso()
         revision_id = str(uuid.uuid4())
         payload_json = payload.model_dump_json()
-        search_text = build_search_text(payload)
         with self._lock, self._connect() as conn:
             exists = conn.execute("SELECT 1 FROM items WHERE id = ?", (item_id,)).fetchone()
             if not exists:
@@ -763,29 +623,8 @@ class Database:
                     now,
                 ),
             )
-            conn.execute("DELETE FROM items_fts WHERE item_id = ?", (item_id,))
-            conn.execute(
-                """
-                INSERT INTO items_fts (item_id, title, summary, search_text)
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    item_id,
-                    unicodedata.normalize("NFC", payload.title),
-                    unicodedata.normalize("NFC", payload.summary),
-                    unicodedata.normalize("NFC", search_text),
-                ),
-            )
-            row = conn.execute(
-                """
-                SELECT i.*, e.source_url, e.thumbnail_url
-                FROM items i
-                JOIN evidence e ON e.id = i.evidence_id
-                WHERE i.id = ?
-                """,
-                (item_id,),
-            ).fetchone()
-            return _row_to_item_detail(row)
+            self._sync_fts(conn, item_id, payload, replace=True)
+            return self._fetch_item_detail(conn, item_id)
 
     def delete_item(self, item_id: str) -> bool:
         with self._lock, self._connect() as conn:

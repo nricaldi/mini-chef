@@ -65,18 +65,14 @@ async def update_item(
             detail=f"Item '{item_id}' not found",
         )
 
-    base_payload = (
-        body.payload.model_copy(deep=True)
-        if body.payload is not None
-        else existing.payload.model_copy(deep=True)
-    )
+    base_payload = body.payload if body.payload is not None else existing.payload
     updates: dict[str, str] = {}
     if body.title is not None:
         updates["title"] = body.title
     if body.summary is not None:
         updates["summary"] = body.summary
 
-    new_payload = base_payload.model_copy(update=updates) if updates else base_payload
+    new_payload = base_payload.model_copy(update=updates, deep=True)
     if new_payload == existing.payload:
         return existing
     new_status = compute_edited_recipe_status(new_payload)

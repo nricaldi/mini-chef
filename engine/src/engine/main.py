@@ -18,20 +18,13 @@ from engine.worker import JobWorker
 _RESERVED_EXACT_PATHS = frozenset({"v1", "health", "docs", "redoc", "openapi.json"})
 
 
-def _is_reserved_path(path: str) -> bool:
-    normalized = path.lstrip("/")
-    if not normalized:
-        return False
-    first_segment = normalized.split("/", 1)[0]
-    return first_segment in _RESERVED_EXACT_PATHS
-
-
 def _mount_static_spa(app: FastAPI, static_root: Path) -> None:
     index_file = static_root / "index.html"
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str) -> FileResponse:
-        if _is_reserved_path(full_path):
+        normalized = full_path.lstrip("/")
+        if normalized and normalized.split("/", 1)[0] in _RESERVED_EXACT_PATHS:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
         if full_path:

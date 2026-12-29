@@ -74,7 +74,6 @@ class AuthMeResponse(BaseModel):
 class IngestRequest(BaseModel):
     url: str
     target_type: TargetType = "recipe"
-    note: str | None = None
     idempotency_key: str | None = None
 
 

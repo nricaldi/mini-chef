@@ -162,18 +162,15 @@ class JobWorker:
                 error_message=None,
             )
 
-            extraction_mode = getattr(adapter, "extraction_mode", "real")
             evidence = self.db.get_evidence_by_canonical_source_id(
                 canonical_source.canonical_source_id,
-                extraction_mode=extraction_mode,
+                extraction_mode=adapter.extraction_mode,
             )
             if evidence is None:
                 async def on_stage(stage: JobStage) -> None:
                     self._record_stage(job_id, stage)
 
                 fetched = await adapter.extract_evidence(canonical_source, on_stage)
-                if fetched.extraction_mode != extraction_mode:
-                    fetched = fetched.model_copy(update={"extraction_mode": extraction_mode})
                 evidence = self.db.upsert_evidence(fetched)
 
             self._record_stage(job_id, "extracting")

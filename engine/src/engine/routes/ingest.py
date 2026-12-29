@@ -71,20 +71,6 @@ async def submit_ingest(
     db: Database = request.app.state.db
     worker: JobWorker = request.app.state.worker
 
-    if effective_key is not None:
-        existing = db.get_job_by_idempotency_key(current_user, effective_key)
-        if existing is not None:
-            _assert_idempotent_match(
-                existing,
-                canonical_source.canonical_source_id,
-                body.target_type,
-            )
-            return IngestResponse(
-                job_id=existing.id,
-                status=existing.status,
-                stage=existing.stage,
-            )
-
     job, created = db.create_job(
         source_url=canonical_source.canonical_url,
         canonical_source_id=canonical_source.canonical_source_id,

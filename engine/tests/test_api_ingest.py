@@ -1,7 +1,6 @@
 """Boundary tests for auth, URL canonicalization, ingestion lifecycle, caching, recovery, and static SPA mount."""
 
 import asyncio
-import sqlite3
 from pathlib import Path
 
 import httpx
@@ -77,6 +76,9 @@ async def test_me_returns_authenticated_username(client: httpx.AsyncClient) -> N
     assert gf.status_code == 200
     assert gf.json() == {"user": "gf"}
 
+    non_ascii = await client.get("/v1/me", headers=[(b"x-api-key", b"caf\xe9-key")])
+    assert non_ascii.status_code == 401
+
 
 @pytest.mark.parametrize(
     ("raw_url", "expected_id", "expected_url"),
@@ -134,16 +136,29 @@ def test_canonicalize_supported_instagram_reel_urls(
         "https://www.instagram.com/reel/AbC123/extra/",
         "https://www.instagram.com/reel/reel/AbC123/",
         "https://www.instagram.com/chef/",
+        "http://[invalid/reel/AbC123/",
+        "https://instagram.com:999999/reel/AbC123/",
     ],
 )
 def test_canonicalize_rejects_unsupported_urls(bad_url: str) -> None:
     assert canonicalize_instagram_reel_url(bad_url) is None
 
 
-async def test_ingest_rejects_unsupported_url_with_422(client: httpx.AsyncClient) -> None:
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://www.tiktok.com/@user/video/999",
+        "http://[invalid/reel/AbC123/",
+        "https://instagram.com:999999/reel/AbC123/",
+    ],
+)
+async def test_ingest_rejects_unsupported_url_with_422(
+    client: httpx.AsyncClient,
+    bad_url: str,
+) -> None:
     response = await client.post(
         "/v1/ingest",
-        json={"url": "https://www.tiktok.com/@user/video/999"},
+        json={"url": bad_url},
         headers=NICO_HEADERS,
     )
     assert response.status_code == 422
@@ -414,31 +429,6 @@ async def test_startup_fails_without_configured_api_keys(tmp_path: Path) -> None
         _ = non_ascii_settings.api_keys_map
 
 
-@pytest.mark.parametrize(
-    "bad_url",
-    [
-        "http://[invalid/reel/AbC123/",
-        "https://instagram.com:999999/reel/AbC123/",
-    ],
-)
-async def test_malformed_url_authorities_return_422_not_500(
-    client: httpx.AsyncClient,
-    bad_url: str,
-) -> None:
-    assert canonicalize_instagram_reel_url(bad_url) is None
-    response = await client.post(
-        "/v1/ingest",
-        json={"url": bad_url},
-        headers=NICO_HEADERS,
-    )
-    assert response.status_code == 422
-
-
-async def test_non_ascii_api_key_header_returns_401_not_500(client: httpx.AsyncClient) -> None:
-    response = await client.get("/v1/me", headers=[(b"x-api-key", b"caf\xe9-key")])
-    assert response.status_code == 401
-
-
 def test_complete_job_with_item_rolls_back_atomically_on_missing_job(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     db = Database(settings.db_path)
@@ -532,101 +522,6 @@ async def test_evidence_cache_is_partitioned_by_extraction_mode(tmp_path: Path) 
             )
             assert (await poll_job(client, r3.json()["job_id"], headers=GF_HEADERS))["status"] == "succeeded"
             assert real_adapter.extract_calls == 1
-
-
-def test_init_db_migrates_legacy_evidence_table_preserving_ids(tmp_path: Path) -> None:
-    db_path = tmp_path / "engine.db"
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.executescript(
-            """
-            CREATE TABLE evidence (
-                id TEXT PRIMARY KEY,
-                canonical_source_id TEXT UNIQUE NOT NULL,
-                platform TEXT NOT NULL,
-                source_url TEXT NOT NULL,
-                title TEXT NOT NULL DEFAULT '',
-                description TEXT NOT NULL DEFAULT '',
-                transcript TEXT NOT NULL DEFAULT '',
-                ocr_text TEXT NOT NULL DEFAULT '',
-                thumbnail_url TEXT,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE items (
-                id TEXT PRIMARY KEY,
-                evidence_id TEXT NOT NULL REFERENCES evidence(id),
-                type TEXT NOT NULL,
-                title TEXT NOT NULL,
-                summary TEXT NOT NULL DEFAULT '',
-                payload_json TEXT NOT NULL,
-                status TEXT NOT NULL,
-                created_by TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            INSERT INTO evidence VALUES (
-                'ev-legacy-1',
-                'ig_reel:Legacy1',
-                'instagram_reel',
-                'https://www.instagram.com/reel/Legacy1/',
-                'Legacy Pasta',
-                '',
-                '',
-                '',
-                'https://cdn.example.com/mock/Legacy1.jpg',
-                '2026-01-01T00:00:00.000000Z'
-            );
-            INSERT INTO items VALUES (
-                'item-legacy-1',
-                'ev-legacy-1',
-                'recipe',
-                'Legacy Pasta',
-                '',
-                '{"title":"Legacy Pasta","summary":"","ingredients":[{"item":"pasta"}],"steps":[{"step_number":1,"instruction":"Boil."}],"tools":[],"tags":[],"missing_information":[],"confidence":"high"}',
-                'ready',
-                'nico',
-                '2026-01-01T00:00:00.000000Z',
-                '2026-01-01T00:00:00.000000Z'
-            );
-            """
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-    db = Database(db_path)
-    db.init_db()
-
-    check_conn = sqlite3.connect(db_path)
-    try:
-        assert check_conn.execute("PRAGMA foreign_key_check;").fetchall() == []
-    finally:
-        check_conn.close()
-
-    migrated_mock = db.get_evidence_by_canonical_source_id(
-        "ig_reel:Legacy1",
-        extraction_mode="mock",
-    )
-    assert migrated_mock is not None
-    assert migrated_mock.id == "ev-legacy-1"
-
-    item = db.get_item("item-legacy-1")
-    assert item is not None
-    assert item.title == "Legacy Pasta"
-
-    real_ev = db.upsert_evidence(
-        EvidenceRecord(
-            id="ev-legacy-real-1",
-            canonical_source_id="ig_reel:Legacy1",
-            platform="instagram_reel",
-            extraction_mode="real",
-            source_url="https://www.instagram.com/reel/Legacy1/",
-            created_at="2026-01-02T00:00:00.000000Z",
-        )
-    )
-    assert real_ev.id == "ev-legacy-real-1"
-    assert db.get_evidence_by_canonical_source_id("ig_reel:Legacy1", extraction_mode="mock") is not None
-    assert db.get_evidence_by_canonical_source_id("ig_reel:Legacy1", extraction_mode="real") is not None
 
 
 async def test_idempotency_key_conflict_for_different_reel_returns_409(
@@ -728,32 +623,27 @@ async def test_second_engine_instance_cannot_steal_active_worker_lock(tmp_path: 
 
 async def test_second_engine_instance_does_not_run_init_db_before_worker_lock(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = make_settings(tmp_path)
     app1 = create_app(settings)
     app2 = create_app(settings)
 
-    async with app1.router.lifespan_context(app1):
-        conn = sqlite3.connect(settings.db_path)
-        try:
-            conn.execute("PRAGMA user_version = 0;")
-            conn.commit()
-        finally:
-            conn.close()
+    init_calls = 0
+    original_init_db = app2.state.db.init_db
 
+    def tracked_init_db() -> None:
+        nonlocal init_calls
+        init_calls += 1
+        original_init_db()
+
+    monkeypatch.setattr(app2.state.db, "init_db", tracked_init_db)
+
+    async with app1.router.lifespan_context(app1):
         with pytest.raises(RuntimeError, match="already owns this database"):
             async with app2.router.lifespan_context(app2):
                 pass
-
-        check_conn = sqlite3.connect(settings.db_path)
-        try:
-            assert check_conn.execute("PRAGMA user_version;").fetchone()[0] == 0
-        finally:
-            check_conn.close()
+        assert init_calls == 0
 
     async with app2.router.lifespan_context(app2):
-        final_conn = sqlite3.connect(settings.db_path)
-        try:
-            assert final_conn.execute("PRAGMA user_version;").fetchone()[0] == 2
-        finally:
-            final_conn.close()
+        assert init_calls == 1
