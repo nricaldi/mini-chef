@@ -1,6 +1,8 @@
 """Integration tests for item listing, recency ordering, FTS5 search, revisioned PATCH, and DELETE."""
 
+import sqlite3
 import unicodedata
+from pathlib import Path
 
 import httpx
 import pytest
@@ -312,3 +314,72 @@ async def test_fts5_search_matches_decomposed_unicode_query(
     )
     assert jalapeno_resp.status_code == 200
     assert [item["id"] for item in jalapeno_resp.json()["items"]] == [jalapeno_id]
+
+
+def test_init_db_rebuilds_legacy_nfd_fts_index_and_handles_combining_marks(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "engine.db"
+    db = Database(db_path)
+    db.init_db()
+
+    yogurt_id = _seed_item(
+        db,
+        canonical_source_id="ig_reel:YogurtLegacy1",
+        title="\u0419\u043e\u0433\u0443\u0440\u0442",
+        summary="Thick strained yogurt.",
+        ingredients=[Ingredient(item="milk")],
+        steps=[RecipeStep(step_number=1, instruction="Culture overnight.")],
+        tools=["pot"],
+        tags=["breakfast"],
+        created_by="nico",
+    )
+    combining_id = _seed_item(
+        db,
+        canonical_source_id="ig_reel:CombiningMark1",
+        title="a\u0323\u0301b tart",
+        summary="Tart with persistent combining marks.",
+        ingredients=[Ingredient(item="flour")],
+        steps=[RecipeStep(step_number=1, instruction="Bake.")],
+        tools=["pan"],
+        tags=["pastry"],
+        created_by="gf",
+    )
+
+    # Simulate a legacy pre-NFC FTS5 row with user_version=0
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DELETE FROM items_fts WHERE item_id = ?", (yogurt_id,))
+        conn.execute(
+            "INSERT INTO items_fts (item_id, title, summary, search_text) VALUES (?, ?, ?, ?)",
+            (
+                yogurt_id,
+                unicodedata.normalize("NFD", "\u0419\u043e\u0433\u0443\u0440\u0442"),
+                "Thick strained yogurt.",
+                "milk pot breakfast",
+            ),
+        )
+        conn.execute("PRAGMA user_version = 0;")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Before rebuild, NFC query misses the NFD-indexed Cyrillic title
+    assert db.list_items(q="\u0419\u043e\u0433\u0443\u0440\u0442") == []
+
+    # Re-initializing rebuilds items_fts to NFC and bumps user_version
+    db.init_db()
+
+    check_conn = sqlite3.connect(db_path)
+    try:
+        assert check_conn.execute("PRAGMA user_version;").fetchone()[0] == 2
+    finally:
+        check_conn.close()
+
+    assert [item.id for item in db.list_items(q="\u0419\u043e\u0433\u0443\u0440\u0442")] == [yogurt_id]
+    assert [
+        item.id
+        for item in db.list_items(q=unicodedata.normalize("NFD", "\u0419\u043e\u0433\u0443\u0440\u0442"))
+    ] == [yogurt_id]
+    assert [item.id for item in db.list_items(q="a\u0323\u0301b")] == [combining_id]
+    assert db.list_items(q="\u0301") == []

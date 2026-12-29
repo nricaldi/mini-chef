@@ -1,8 +1,10 @@
 """Sequential background worker processing ingestion jobs with concurrency=1."""
 
 import asyncio
+import fcntl
 import logging
 from collections.abc import Callable
+from typing import IO
 
 from engine.adapters.router import AdapterRouter
 from engine.db import Database
@@ -34,33 +36,70 @@ class JobWorker:
         self._queue: asyncio.Queue[str] | None = None
         self._enqueued: set[str] = set()
         self._task: asyncio.Task[None] | None = None
+        self._lock_file: IO[str] | None = None
+
+    def _acquire_worker_lock(self) -> None:
+        if self._lock_file is not None:
+            return
+        self.db.db_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.db.db_path.with_suffix(".worker.lock")
+        lock_file = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            lock_file.close()
+            raise RuntimeError(
+                "Another ingestion engine worker already owns this database."
+            ) from exc
+        except Exception:
+            lock_file.close()
+            raise
+        self._lock_file = lock_file
+
+    def _release_worker_lock(self) -> None:
+        if self._lock_file is None:
+            return
+        lock_file = self._lock_file
+        self._lock_file = None
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
 
     async def start(self) -> None:
         """Recover pending or interrupted jobs and start the sequential worker task."""
         if self._task is not None and not self._task.done():
             return
 
-        self._queue = asyncio.Queue()
-        self._enqueued.clear()
+        self._acquire_worker_lock()
+        try:
+            self._queue = asyncio.Queue()
+            self._enqueued.clear()
 
-        incomplete = self.db.list_incomplete_jobs()
-        for job in incomplete:
-            if job.status == "running":
-                self.db.update_job(
-                    job.id,
-                    status="queued",
-                    stage="queued",
-                    error_message=None,
-                )
-            await self.enqueue(job.id)
+            incomplete = self.db.list_incomplete_jobs()
+            for job in incomplete:
+                if job.status == "running":
+                    self.db.update_job(
+                        job.id,
+                        status="queued",
+                        stage="queued",
+                        error_message=None,
+                    )
+                await self.enqueue(job.id)
 
-        self._task = asyncio.create_task(self._run_loop(), name="engine-job-worker")
+            self._task = asyncio.create_task(self._run_loop(), name="engine-job-worker")
+        except Exception:
+            self._queue = None
+            self._enqueued.clear()
+            self._release_worker_lock()
+            raise
 
     async def stop(self) -> None:
         """Stop the worker loop cleanly."""
         if self._task is None:
             self._queue = None
             self._enqueued.clear()
+            self._release_worker_lock()
             return
         self._task.cancel()
         try:
@@ -71,6 +110,7 @@ class JobWorker:
             self._task = None
             self._queue = None
             self._enqueued.clear()
+            self._release_worker_lock()
 
     async def enqueue(self, job_id: str) -> None:
         """Enqueue a job ID if it is not already queued or actively running."""

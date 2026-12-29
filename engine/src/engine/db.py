@@ -1,6 +1,5 @@
 """SQLite + FTS5 persistence layer for evidence, items, revisions, and jobs."""
 
-import re
 import sqlite3
 import threading
 import unicodedata
@@ -24,7 +23,7 @@ from engine.models import (
 )
 
 _UNSET: Any = object()
-_TOKEN_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
+_SCHEMA_VERSION = 2
 
 
 def utc_now_iso() -> str:
@@ -55,7 +54,20 @@ def build_search_text(payload: RecipePayload) -> str:
 def build_fts_query(raw_query: str) -> str | None:
     """Tokenize user input into a safe FTS5 prefix-match query string."""
     normalized = unicodedata.normalize("NFC", raw_query)
-    tokens = _TOKEN_RE.findall(normalized)
+    tokens: list[str] = []
+    current: list[str] = []
+    for ch in normalized:
+        if ch.isalnum() or unicodedata.category(ch) in ("Mn", "Mc"):
+            current.append(ch)
+        elif current:
+            token = "".join(current)
+            if any(c.isalnum() for c in token):
+                tokens.append(token)
+            current = []
+    if current:
+        token = "".join(current)
+        if any(c.isalnum() for c in token):
+            tokens.append(token)
     if not tokens:
         return None
     return " ".join(f'"{token}"*' for token in tokens)
@@ -224,6 +236,32 @@ class Database:
                     """
                 )
                 self._migrate_evidence_table_if_needed(conn)
+                self._rebuild_fts_if_needed(conn)
+
+    def _rebuild_fts_if_needed(self, conn: sqlite3.Connection) -> None:
+        version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+        if version >= _SCHEMA_VERSION:
+            return
+        rows = conn.execute(
+            "SELECT id, title, summary, payload_json FROM items"
+        ).fetchall()
+        conn.execute("DELETE FROM items_fts;")
+        for row in rows:
+            payload = RecipePayload.model_validate_json(row["payload_json"])
+            search_text = build_search_text(payload)
+            conn.execute(
+                """
+                INSERT INTO items_fts (item_id, title, summary, search_text)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    row["id"],
+                    unicodedata.normalize("NFC", row["title"]),
+                    unicodedata.normalize("NFC", row["summary"]),
+                    unicodedata.normalize("NFC", search_text),
+                ),
+            )
+        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION};")
 
     def _migrate_evidence_table_if_needed(self, conn: sqlite3.Connection) -> None:
         columns = {

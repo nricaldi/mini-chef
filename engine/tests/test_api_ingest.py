@@ -693,3 +693,34 @@ def test_list_jobs_surfaces_running_job_with_more_than_ten_active_imports(tmp_pa
     assert jobs[0].id == running_job.id
     assert jobs[0].status == "running"
     assert all(job.status in {"running", "queued"} for job in jobs)
+
+
+async def test_second_engine_instance_cannot_steal_active_worker_lock(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    app1 = create_app(settings)
+    app2 = create_app(settings)
+
+    async with app1.router.lifespan_context(app1):
+        running_job, _ = app1.state.db.create_job(
+            source_url="https://www.instagram.com/reel/ActiveLock1/",
+            canonical_source_id="ig_reel:ActiveLock1",
+            target_type="recipe",
+            created_by="nico",
+            status="running",
+            stage="transcribing",
+        )
+        with pytest.raises(RuntimeError, match="already owns this database"):
+            async with app2.router.lifespan_context(app2):
+                pass
+
+        still_running = app1.state.db.get_job(running_job.id)
+        assert still_running is not None
+        assert still_running.status == "running"
+        assert still_running.stage == "transcribing"
+
+    # Once app1 stops, app2 acquires the lock cleanly and recovers the job.
+    async with app2.router.lifespan_context(app2):
+        transport = httpx.ASGITransport(app=app2)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            recovered = await poll_job(client, running_job.id, headers=NICO_HEADERS)
+            assert recovered["status"] == "succeeded"
