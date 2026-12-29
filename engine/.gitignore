@@ -1,0 +1,9 @@
+data/
+*.db
+*.sqlite*
+*.worker.lock
+.venv/
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
