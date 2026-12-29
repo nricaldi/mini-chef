@@ -64,7 +64,6 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         resolved_settings.validate_startup()
-        db.init_db()
         await worker.start()
         try:
             yield

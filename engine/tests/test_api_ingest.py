@@ -724,3 +724,36 @@ async def test_second_engine_instance_cannot_steal_active_worker_lock(tmp_path: 
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             recovered = await poll_job(client, running_job.id, headers=NICO_HEADERS)
             assert recovered["status"] == "succeeded"
+
+
+async def test_second_engine_instance_does_not_run_init_db_before_worker_lock(
+    tmp_path: Path,
+) -> None:
+    settings = make_settings(tmp_path)
+    app1 = create_app(settings)
+    app2 = create_app(settings)
+
+    async with app1.router.lifespan_context(app1):
+        conn = sqlite3.connect(settings.db_path)
+        try:
+            conn.execute("PRAGMA user_version = 0;")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(RuntimeError, match="already owns this database"):
+            async with app2.router.lifespan_context(app2):
+                pass
+
+        check_conn = sqlite3.connect(settings.db_path)
+        try:
+            assert check_conn.execute("PRAGMA user_version;").fetchone()[0] == 0
+        finally:
+            check_conn.close()
+
+    async with app2.router.lifespan_context(app2):
+        final_conn = sqlite3.connect(settings.db_path)
+        try:
+            assert final_conn.execute("PRAGMA user_version;").fetchone()[0] == 2
+        finally:
+            final_conn.close()

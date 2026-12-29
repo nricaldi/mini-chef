@@ -73,6 +73,7 @@ class JobWorker:
 
         self._acquire_worker_lock()
         try:
+            self.db.init_db()
             self._queue = asyncio.Queue()
             self._enqueued.clear()
 
