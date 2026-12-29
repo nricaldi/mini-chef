@@ -19,6 +19,7 @@ class _UnconfiguredInstagramAdapter:
     """Placeholder adapter used when MOCK_EXTRACTION=0 and no real adapter is installed."""
 
     platform = "instagram_reel"
+    extraction_mode = "real"
 
     def canonicalize(self, url: str) -> CanonicalSource | None:
         return canonicalize_instagram_reel_url(url)

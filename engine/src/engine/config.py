@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     llm_base_url: str = "http://localhost:11434"
     llm_model: str = "gemma4:e4b"
     llm_api_key: str = ""
-    api_keys: str = "nico:dev-nico-key,gf:dev-gf-key"
+    api_keys: str = ""
     data_dir: Path = Path("./data")
     mock_extraction: bool = True
     static_dir: str = ""
@@ -47,8 +47,16 @@ class Settings(BaseSettings):
             key = key.strip()
             if not username or not key:
                 continue
+            if not key.isascii():
+                raise ValueError("Configured API keys must be ASCII.")
             mapping[key] = username
         return mapping
+
+    def validate_startup(self) -> None:
+        if not self.api_keys_map:
+            raise RuntimeError(
+                "API_KEYS must configure at least one 'username:key' entry (see engine/.env.example)."
+            )
 
     @property
     def cors_origins_list(self) -> list[str]:

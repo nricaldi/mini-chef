@@ -17,6 +17,7 @@ class MockInstagramAdapter:
     """Fast deterministic adapter emitting realistic stage transitions and evidence."""
 
     platform = "instagram_reel"
+    extraction_mode = "mock"
 
     def __init__(self, stage_delay_seconds: float = 0.0) -> None:
         self.stage_delay_seconds = stage_delay_seconds
@@ -53,6 +54,7 @@ class MockInstagramAdapter:
                 id=record_id,
                 canonical_source_id=source.canonical_source_id,
                 platform=self.platform,
+                extraction_mode=self.extraction_mode,
                 source_url=source.canonical_url,
                 title="Weekend Cat Zoomies",
                 description="Just my cat sprinting across the living room at 3am.",
@@ -67,6 +69,7 @@ class MockInstagramAdapter:
                 id=record_id,
                 canonical_source_id=source.canonical_source_id,
                 platform=self.platform,
+                extraction_mode=self.extraction_mode,
                 source_url=source.canonical_url,
                 title="Quick Spicy Chili Noodles",
                 description="Easy chili oil noodles. Quantities were eyeballed in the clip.",
@@ -80,6 +83,7 @@ class MockInstagramAdapter:
             id=record_id,
             canonical_source_id=source.canonical_source_id,
             platform=self.platform,
+            extraction_mode=self.extraction_mode,
             source_url=source.canonical_url,
             title="Crispy Garlic Butter Pasta",
             description="Weeknight crispy garlic butter pasta with toasted parmesan breadcrumbs.",

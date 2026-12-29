@@ -31,7 +31,7 @@ class JobWorker:
         self.adapter_router = adapter_router
         self.extractor_registry = extractor_registry
         self._on_stage_transition = on_stage_transition
-        self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._queue: asyncio.Queue[str] | None = None
         self._enqueued: set[str] = set()
         self._task: asyncio.Task[None] | None = None
 
@@ -39,6 +39,9 @@ class JobWorker:
         """Recover pending or interrupted jobs and start the sequential worker task."""
         if self._task is not None and not self._task.done():
             return
+
+        self._queue = asyncio.Queue()
+        self._enqueued.clear()
 
         incomplete = self.db.list_incomplete_jobs()
         for job in incomplete:
@@ -56,6 +59,8 @@ class JobWorker:
     async def stop(self) -> None:
         """Stop the worker loop cleanly."""
         if self._task is None:
+            self._queue = None
+            self._enqueued.clear()
             return
         self._task.cancel()
         try:
@@ -64,17 +69,24 @@ class JobWorker:
             pass
         finally:
             self._task = None
+            self._queue = None
+            self._enqueued.clear()
 
     async def enqueue(self, job_id: str) -> None:
         """Enqueue a job ID if it is not already queued or actively running."""
+        if self._queue is None:
+            raise RuntimeError("JobWorker is not running")
         if job_id in self._enqueued:
             return
         self._enqueued.add(job_id)
         await self._queue.put(job_id)
 
     async def _run_loop(self) -> None:
+        queue = self._queue
+        if queue is None:
+            return
         while True:
-            job_id = await self._queue.get()
+            job_id = await queue.get()
             try:
                 await self._process_job(job_id)
             except asyncio.CancelledError:
@@ -83,7 +95,7 @@ class JobWorker:
                 logger.exception("Unhandled error while processing job %s", job_id)
             finally:
                 self._enqueued.discard(job_id)
-                self._queue.task_done()
+                queue.task_done()
 
     def _record_stage(self, job_id: str, stage: JobStage, *, status: str | None = None) -> None:
         kwargs: dict[str, object] = {"stage": stage}
@@ -109,14 +121,18 @@ class JobWorker:
                 error_message=None,
             )
 
+            extraction_mode = getattr(adapter, "extraction_mode", "real")
             evidence = self.db.get_evidence_by_canonical_source_id(
-                canonical_source.canonical_source_id
+                canonical_source.canonical_source_id,
+                extraction_mode=extraction_mode,
             )
             if evidence is None:
                 async def on_stage(stage: JobStage) -> None:
                     self._record_stage(job_id, stage)
 
                 fetched = await adapter.extract_evidence(canonical_source, on_stage)
+                if fetched.extraction_mode != extraction_mode:
+                    fetched = fetched.model_copy(update={"extraction_mode": extraction_mode})
                 evidence = self.db.upsert_evidence(fetched)
 
             self._record_stage(job_id, "extracting")
@@ -130,19 +146,13 @@ class JobWorker:
                 )
 
             item_status = compute_recipe_status(payload)
-            item = self.db.create_item(
+            self.db.complete_job_with_item(
+                job_id=job_id,
                 evidence_id=evidence.id,
                 item_type=job.target_type,
                 payload=payload,
                 status=item_status,
                 created_by=job.created_by,
-            )
-            self.db.update_job(
-                job_id,
-                status="succeeded",
-                stage="done",
-                item_id=item.id,
-                error_message=None,
             )
             if self._on_stage_transition is not None:
                 self._on_stage_transition(job_id, "done")

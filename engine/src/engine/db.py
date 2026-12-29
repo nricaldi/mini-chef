@@ -64,6 +64,7 @@ def _row_to_evidence(row: sqlite3.Row) -> EvidenceRecord:
         id=row["id"],
         canonical_source_id=row["canonical_source_id"],
         platform=row["platform"],
+        extraction_mode=row["extraction_mode"],
         source_url=row["source_url"],
         title=row["title"],
         description=row["description"],
@@ -155,15 +156,17 @@ class Database:
                     """
                     CREATE TABLE IF NOT EXISTS evidence (
                         id TEXT PRIMARY KEY,
-                        canonical_source_id TEXT UNIQUE NOT NULL,
+                        canonical_source_id TEXT NOT NULL,
                         platform TEXT NOT NULL,
+                        extraction_mode TEXT NOT NULL DEFAULT 'real',
                         source_url TEXT NOT NULL,
                         title TEXT NOT NULL DEFAULT '',
                         description TEXT NOT NULL DEFAULT '',
                         transcript TEXT NOT NULL DEFAULT '',
                         ocr_text TEXT NOT NULL DEFAULT '',
                         thumbnail_url TEXT,
-                        created_at TEXT NOT NULL
+                        created_at TEXT NOT NULL,
+                        UNIQUE(canonical_source_id, extraction_mode)
                     );
 
                     CREATE TABLE IF NOT EXISTS items (
@@ -222,19 +225,21 @@ class Database:
     def get_evidence_by_canonical_source_id(
         self,
         canonical_source_id: str,
+        *,
+        extraction_mode: str = "real",
     ) -> EvidenceRecord | None:
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM evidence WHERE canonical_source_id = ?",
-                (canonical_source_id,),
+                "SELECT * FROM evidence WHERE canonical_source_id = ? AND extraction_mode = ?",
+                (canonical_source_id, extraction_mode),
             ).fetchone()
             return _row_to_evidence(row) if row else None
 
     def upsert_evidence(self, record: EvidenceRecord) -> EvidenceRecord:
         with self._lock, self._connect() as conn:
             existing = conn.execute(
-                "SELECT * FROM evidence WHERE canonical_source_id = ?",
-                (record.canonical_source_id,),
+                "SELECT * FROM evidence WHERE canonical_source_id = ? AND extraction_mode = ?",
+                (record.canonical_source_id, record.extraction_mode),
             ).fetchone()
             if existing:
                 return _row_to_evidence(existing)
@@ -242,15 +247,16 @@ class Database:
                 conn.execute(
                     """
                     INSERT INTO evidence (
-                        id, canonical_source_id, platform, source_url,
-                        title, description, transcript, ocr_text,
+                        id, canonical_source_id, platform, extraction_mode,
+                        source_url, title, description, transcript, ocr_text,
                         thumbnail_url, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.id,
                         record.canonical_source_id,
                         record.platform,
+                        record.extraction_mode,
                         record.source_url,
                         record.title,
                         record.description,
@@ -263,8 +269,8 @@ class Database:
                 return record
             except sqlite3.IntegrityError:
                 row = conn.execute(
-                    "SELECT * FROM evidence WHERE canonical_source_id = ?",
-                    (record.canonical_source_id,),
+                    "SELECT * FROM evidence WHERE canonical_source_id = ? AND extraction_mode = ?",
+                    (record.canonical_source_id, record.extraction_mode),
                 ).fetchone()
                 if row:
                     return _row_to_evidence(row)
@@ -395,6 +401,68 @@ class Database:
             ).fetchall()
             return [_row_to_job(row) for row in rows]
 
+    def _insert_item_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        evidence_id: str,
+        item_type: TargetType,
+        payload: RecipePayload,
+        status: ItemStatus,
+        created_by: str,
+        now: str,
+    ) -> str:
+        item_id = str(uuid.uuid4())
+        revision_id = str(uuid.uuid4())
+        payload_json = payload.model_dump_json()
+        search_text = build_search_text(payload)
+        conn.execute(
+            """
+            INSERT INTO items (
+                id, evidence_id, type, title, summary,
+                payload_json, status, created_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                item_id,
+                evidence_id,
+                item_type,
+                payload.title,
+                payload.summary,
+                payload_json,
+                status,
+                created_by,
+                now,
+                now,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO item_revisions (
+                id, item_id, revision_number, title, summary,
+                payload_json, edited_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                revision_id,
+                item_id,
+                1,
+                payload.title,
+                payload.summary,
+                payload_json,
+                created_by,
+                now,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO items_fts (item_id, title, summary, search_text)
+            VALUES (?, ?, ?, ?)
+            """,
+            (item_id, payload.title, payload.summary, search_text),
+        )
+        return item_id
+
     def create_item(
         self,
         *,
@@ -405,56 +473,59 @@ class Database:
         created_by: str,
     ) -> ItemDetail:
         now = utc_now_iso()
-        item_id = str(uuid.uuid4())
-        revision_id = str(uuid.uuid4())
-        payload_json = payload.model_dump_json()
-        search_text = build_search_text(payload)
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO items (
-                    id, evidence_id, type, title, summary,
-                    payload_json, status, created_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    item_id,
-                    evidence_id,
-                    item_type,
-                    payload.title,
-                    payload.summary,
-                    payload_json,
-                    status,
-                    created_by,
-                    now,
-                    now,
-                ),
+            item_id = self._insert_item_in_tx(
+                conn,
+                evidence_id=evidence_id,
+                item_type=item_type,
+                payload=payload,
+                status=status,
+                created_by=created_by,
+                now=now,
             )
-            conn.execute(
+            row = conn.execute(
                 """
-                INSERT INTO item_revisions (
-                    id, item_id, revision_number, title, summary,
-                    payload_json, edited_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                SELECT i.*, e.source_url, e.thumbnail_url
+                FROM items i
+                JOIN evidence e ON e.id = i.evidence_id
+                WHERE i.id = ?
                 """,
-                (
-                    revision_id,
-                    item_id,
-                    1,
-                    payload.title,
-                    payload.summary,
-                    payload_json,
-                    created_by,
-                    now,
-                ),
+                (item_id,),
+            ).fetchone()
+            return _row_to_item_detail(row)
+
+    def complete_job_with_item(
+        self,
+        *,
+        job_id: str,
+        evidence_id: str,
+        item_type: TargetType,
+        payload: RecipePayload,
+        status: ItemStatus,
+        created_by: str,
+    ) -> ItemDetail:
+        now = utc_now_iso()
+        with self._lock, self._connect() as conn:
+            item_id = self._insert_item_in_tx(
+                conn,
+                evidence_id=evidence_id,
+                item_type=item_type,
+                payload=payload,
+                status=status,
+                created_by=created_by,
+                now=now,
             )
-            conn.execute(
+            cursor = conn.execute(
                 """
-                INSERT INTO items_fts (item_id, title, summary, search_text)
-                VALUES (?, ?, ?, ?)
+                UPDATE jobs
+                SET status = 'succeeded', stage = 'done', item_id = ?,
+                    error_message = NULL, updated_at = ?
+                WHERE id = ?
                 """,
-                (item_id, payload.title, payload.summary, search_text),
+                (item_id, now, job_id),
             )
+            if cursor.rowcount != 1:
+                raise LookupError(f"Job '{job_id}' not found")
             row = conn.execute(
                 """
                 SELECT i.*, e.source_url, e.thumbnail_url

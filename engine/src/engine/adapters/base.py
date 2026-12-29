@@ -34,6 +34,7 @@ class CanonicalSource:
 
 class SourceAdapter(Protocol):
     platform: str
+    extraction_mode: str
 
     def canonicalize(self, url: str) -> CanonicalSource | None: ...
 
@@ -57,10 +58,14 @@ def canonicalize_instagram_reel_url(url: str) -> CanonicalSource | None:
     cleaned = url.strip()
     if not cleaned:
         return None
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        hostname = (parsed.hostname or "").lower()
+        _ = parsed.port
+    except ValueError:
+        return None
     if parsed.scheme.lower() not in {"http", "https"}:
         return None
-    hostname = (parsed.hostname or "").lower()
     if hostname not in _INSTAGRAM_HOSTS:
         return None
 

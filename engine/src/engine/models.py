@@ -53,6 +53,7 @@ class EvidenceRecord(BaseModel):
     id: str
     canonical_source_id: str
     platform: str
+    extraction_mode: str = "real"
     source_url: str
     title: str = ""
     description: str = ""

@@ -1,5 +1,6 @@
 """Boundary tests for auth, URL canonicalization, ingestion lifecycle, caching, recovery, and static SPA mount."""
 
+import asyncio
 from pathlib import Path
 
 import httpx
@@ -10,14 +11,15 @@ from engine.adapters.mock import MockInstagramAdapter
 from engine.adapters.router import AdapterRouter
 from engine.db import Database
 from engine.main import create_app
-from engine.models import EvidenceRecord, JobStage
+from engine.models import EvidenceRecord, Ingredient, JobStage, RecipePayload, RecipeStep
 from conftest import GF_HEADERS, NICO_HEADERS, make_settings, poll_job
 
 
 class CountingMockInstagramAdapter:
     platform = "instagram_reel"
 
-    def __init__(self) -> None:
+    def __init__(self, *, extraction_mode: str = "mock") -> None:
+        self.extraction_mode = extraction_mode
         self._inner = MockInstagramAdapter()
         self.extract_calls = 0
 
@@ -30,7 +32,8 @@ class CountingMockInstagramAdapter:
         on_stage: StageCallback,
     ) -> EvidenceRecord:
         self.extract_calls += 1
-        return await self._inner.extract_evidence(source, on_stage)
+        record = await self._inner.extract_evidence(source, on_stage)
+        return record.model_copy(update={"extraction_mode": self.extraction_mode})
 
 
 async def test_health_is_public(client: httpx.AsyncClient) -> None:
@@ -397,3 +400,134 @@ async def test_static_spa_fallback_does_not_shadow_api_routes(tmp_path: Path) ->
             assert "Mini Chef SPA" in (await client.get("/recipes/some-id")).text
             traversal = await client.get("/..%2Fsecret.txt")
             assert "do-not-expose" not in traversal.text
+
+
+async def test_startup_fails_without_configured_api_keys(tmp_path: Path) -> None:
+    app = create_app(make_settings(tmp_path, api_keys=""))
+    with pytest.raises(RuntimeError, match="API_KEYS"):
+        async with app.router.lifespan_context(app):
+            pass
+
+    non_ascii_settings = make_settings(tmp_path, api_keys="nico:caf\u00e9")
+    with pytest.raises(ValueError, match="ASCII"):
+        _ = non_ascii_settings.api_keys_map
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://[invalid/reel/AbC123/",
+        "https://instagram.com:999999/reel/AbC123/",
+    ],
+)
+async def test_malformed_url_authorities_return_422_not_500(
+    client: httpx.AsyncClient,
+    bad_url: str,
+) -> None:
+    assert canonicalize_instagram_reel_url(bad_url) is None
+    response = await client.post(
+        "/v1/ingest",
+        json={"url": bad_url},
+        headers=NICO_HEADERS,
+    )
+    assert response.status_code == 422
+
+
+async def test_non_ascii_api_key_header_returns_401_not_500(client: httpx.AsyncClient) -> None:
+    response = await client.get("/v1/me", headers=[(b"x-api-key", b"caf\xe9-key")])
+    assert response.status_code == 401
+
+
+def test_complete_job_with_item_rolls_back_atomically_on_missing_job(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    db = Database(settings.db_path)
+    db.init_db()
+    evidence = db.upsert_evidence(
+        EvidenceRecord(
+            id="ev-atomic-1",
+            canonical_source_id="ig_reel:Atomic1",
+            platform="instagram_reel",
+            extraction_mode="mock",
+            source_url="https://www.instagram.com/reel/Atomic1/",
+            created_at="2026-01-01T00:00:00.000000Z",
+        )
+    )
+    payload = RecipePayload(
+        title="Atomic Rollback Pasta",
+        summary="Should never persist if job update fails.",
+        ingredients=[Ingredient(item="garlic")],
+        steps=[RecipeStep(step_number=1, instruction="Cook garlic.")],
+        confidence="high",
+    )
+    with pytest.raises(LookupError, match="missing-job"):
+        db.complete_job_with_item(
+            job_id="missing-job",
+            evidence_id=evidence.id,
+            item_type="recipe",
+            payload=payload,
+            status="ready",
+            created_by="nico",
+        )
+    assert db.list_items() == []
+    assert db.list_items(q="garlic") == []
+
+
+def test_app_lifespan_restart_across_new_event_loop_processes_jobs(tmp_path: Path) -> None:
+    app = create_app(make_settings(tmp_path))
+
+    async def ingest_once(shortcode: str) -> str:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                submit = await client.post(
+                    "/v1/ingest",
+                    json={"url": f"https://www.instagram.com/reel/{shortcode}/"},
+                    headers=NICO_HEADERS,
+                )
+                assert submit.status_code == 202
+                job = await poll_job(client, submit.json()["job_id"])
+                assert job["status"] == "succeeded"
+                assert job["item_id"] is not None
+                return job["item_id"]
+
+    first_item = asyncio.run(ingest_once("LoopOne1"))
+    second_item = asyncio.run(ingest_once("LoopTwo2"))
+    assert first_item != second_item
+
+
+async def test_evidence_cache_is_partitioned_by_extraction_mode(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    mock_adapter = CountingMockInstagramAdapter(extraction_mode="mock")
+    real_adapter = CountingMockInstagramAdapter(extraction_mode="real")
+
+    mock_app = create_app(settings, adapter_router=AdapterRouter([mock_adapter]))
+    async with mock_app.router.lifespan_context(mock_app):
+        transport = httpx.ASGITransport(app=mock_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r1 = await client.post(
+                "/v1/ingest",
+                json={"url": "https://www.instagram.com/reel/ModeCache1/"},
+                headers=NICO_HEADERS,
+            )
+            assert (await poll_job(client, r1.json()["job_id"]))["status"] == "succeeded"
+    assert mock_adapter.extract_calls == 1
+
+    real_app = create_app(settings, adapter_router=AdapterRouter([real_adapter]))
+    async with real_app.router.lifespan_context(real_app):
+        transport = httpx.ASGITransport(app=real_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r2 = await client.post(
+                "/v1/ingest",
+                json={"url": "https://www.instagram.com/reel/ModeCache1/"},
+                headers=NICO_HEADERS,
+            )
+            assert (await poll_job(client, r2.json()["job_id"]))["status"] == "succeeded"
+            assert real_adapter.extract_calls == 1
+
+            r3 = await client.post(
+                "/v1/ingest",
+                json={"url": "https://www.instagram.com/reel/ModeCache1/"},
+                headers=GF_HEADERS,
+            )
+            assert (await poll_job(client, r3.json()["job_id"], headers=GF_HEADERS))["status"] == "succeeded"
+            assert real_adapter.extract_calls == 1
