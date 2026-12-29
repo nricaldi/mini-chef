@@ -1,5 +1,7 @@
 """Integration tests for item listing, recency ordering, FTS5 search, revisioned PATCH, and DELETE."""
 
+import unicodedata
+
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -268,3 +270,45 @@ async def test_empty_or_noop_patch_does_not_clear_needs_review_or_add_revision(
     assert same_patch.status_code == 200
     assert same_patch.json()["status"] == "needs_review"
     assert len(db.list_item_revisions(item_id)) == 1
+
+
+async def test_fts5_search_matches_decomposed_unicode_query(
+    engine_app: FastAPI,
+    client: httpx.AsyncClient,
+) -> None:
+    db: Database = engine_app.state.db
+    creme_id = _seed_item(
+        db,
+        canonical_source_id="ig_reel:CremeBrulee1",
+        title="Cr\u00e8me br\u00fbl\u00e9e",
+        summary="Vanilla custard with caramelized sugar crust.",
+        ingredients=[Ingredient(item="heavy cream")],
+        steps=[RecipeStep(step_number=1, instruction="Bake in a water bath.")],
+        tools=["ramekin"],
+        tags=["dessert"],
+        created_by="nico",
+    )
+    jalapeno_id = _seed_item(
+        db,
+        canonical_source_id="ig_reel:JalapenoSalsa1",
+        title=unicodedata.normalize("NFD", "Jalape\u00f1o Salsa"),
+        summary="Bright roasted salsa.",
+        ingredients=[Ingredient(item=unicodedata.normalize("NFD", "jalape\u00f1o"))],
+        steps=[RecipeStep(step_number=1, instruction="Blend until smooth.")],
+        tools=["blender"],
+        tags=["salsa"],
+        created_by="gf",
+    )
+
+    creme_nfd = unicodedata.normalize("NFD", "Cr\u00e8me")
+    creme_resp = await client.get("/v1/items", params={"q": creme_nfd}, headers=NICO_HEADERS)
+    assert creme_resp.status_code == 200
+    assert [item["id"] for item in creme_resp.json()["items"]] == [creme_id]
+
+    jalapeno_resp = await client.get(
+        "/v1/items",
+        params={"q": "Jalape\u00f1o"},
+        headers=NICO_HEADERS,
+    )
+    assert jalapeno_resp.status_code == 200
+    assert [item["id"] for item in jalapeno_resp.json()["items"]] == [jalapeno_id]

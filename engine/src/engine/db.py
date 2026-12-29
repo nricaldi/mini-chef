@@ -3,6 +3,7 @@
 import re
 import sqlite3
 import threading
+import unicodedata
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -53,7 +54,8 @@ def build_search_text(payload: RecipePayload) -> str:
 
 def build_fts_query(raw_query: str) -> str | None:
     """Tokenize user input into a safe FTS5 prefix-match query string."""
-    tokens = _TOKEN_RE.findall(raw_query)
+    normalized = unicodedata.normalize("NFC", raw_query)
+    tokens = _TOKEN_RE.findall(normalized)
     if not tokens:
         return None
     return " ".join(f'"{token}"*' for token in tokens)
@@ -458,7 +460,18 @@ class Database:
     def list_jobs(self, limit: int = 10) -> list[JobResponse]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                """
+                SELECT * FROM jobs
+                ORDER BY
+                    CASE status
+                        WHEN 'running' THEN 0
+                        WHEN 'queued' THEN 1
+                        ELSE 2
+                    END ASC,
+                    created_at DESC,
+                    rowid DESC
+                LIMIT ?
+                """,
                 (limit,),
             ).fetchall()
             return [_row_to_job(row) for row in rows]
@@ -532,7 +545,12 @@ class Database:
             INSERT INTO items_fts (item_id, title, summary, search_text)
             VALUES (?, ?, ?, ?)
             """,
-            (item_id, payload.title, payload.summary, search_text),
+            (
+                item_id,
+                unicodedata.normalize("NFC", payload.title),
+                unicodedata.normalize("NFC", payload.summary),
+                unicodedata.normalize("NFC", search_text),
+            ),
         )
         return item_id
 
@@ -713,7 +731,12 @@ class Database:
                 INSERT INTO items_fts (item_id, title, summary, search_text)
                 VALUES (?, ?, ?, ?)
                 """,
-                (item_id, payload.title, payload.summary, search_text),
+                (
+                    item_id,
+                    unicodedata.normalize("NFC", payload.title),
+                    unicodedata.normalize("NFC", payload.summary),
+                    unicodedata.normalize("NFC", search_text),
+                ),
             )
             row = conn.execute(
                 """

@@ -656,3 +656,40 @@ async def test_idempotency_key_conflict_for_different_reel_returns_409(
     assert conflict.status_code == 409
 
     await poll_job(client, first_job_id, headers=NICO_HEADERS)
+
+
+def test_list_jobs_surfaces_running_job_with_more_than_ten_active_imports(tmp_path: Path) -> None:
+    db = Database(make_settings(tmp_path).db_path)
+    db.init_db()
+
+    running_job, _ = db.create_job(
+        source_url="https://www.instagram.com/reel/RunningOldest/",
+        canonical_source_id="ig_reel:RunningOldest",
+        target_type="recipe",
+        created_by="nico",
+        status="running",
+        stage="transcribing",
+    )
+    for i in range(10):
+        db.create_job(
+            source_url=f"https://www.instagram.com/reel/Queued{i}/",
+            canonical_source_id=f"ig_reel:Queued{i}",
+            target_type="recipe",
+            created_by="gf",
+            status="queued",
+            stage="queued",
+        )
+    db.create_job(
+        source_url="https://www.instagram.com/reel/SucceededNewest/",
+        canonical_source_id="ig_reel:SucceededNewest",
+        target_type="recipe",
+        created_by="nico",
+        status="succeeded",
+        stage="done",
+    )
+
+    jobs = db.list_jobs(limit=10)
+    assert len(jobs) == 10
+    assert jobs[0].id == running_job.id
+    assert jobs[0].status == "running"
+    assert all(job.status in {"running", "queued"} for job in jobs)
