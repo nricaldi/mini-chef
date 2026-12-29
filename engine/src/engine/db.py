@@ -221,6 +221,79 @@ class Database:
                     );
                     """
                 )
+                self._migrate_evidence_table_if_needed(conn)
+
+    def _migrate_evidence_table_if_needed(self, conn: sqlite3.Connection) -> None:
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(evidence)").fetchall()
+        }
+        if "extraction_mode" in columns:
+            return
+
+        if conn.in_transaction:
+            conn.commit()
+
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        conn.execute("PRAGMA legacy_alter_table=ON;")
+        try:
+            conn.execute("BEGIN;")
+            conn.execute(
+                """
+                CREATE TABLE evidence_new (
+                    id TEXT PRIMARY KEY,
+                    canonical_source_id TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    extraction_mode TEXT NOT NULL DEFAULT 'real',
+                    source_url TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    transcript TEXT NOT NULL DEFAULT '',
+                    ocr_text TEXT NOT NULL DEFAULT '',
+                    thumbnail_url TEXT,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(canonical_source_id, extraction_mode)
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO evidence_new (
+                    id, canonical_source_id, platform, extraction_mode,
+                    source_url, title, description, transcript, ocr_text,
+                    thumbnail_url, created_at
+                )
+                SELECT
+                    id,
+                    canonical_source_id,
+                    platform,
+                    CASE
+                        WHEN thumbnail_url LIKE 'https://cdn.example.com/mock/%' THEN 'mock'
+                        ELSE 'real'
+                    END,
+                    source_url,
+                    title,
+                    description,
+                    transcript,
+                    ocr_text,
+                    thumbnail_url,
+                    created_at
+                FROM evidence;
+                """
+            )
+            conn.execute("DROP TABLE evidence;")
+            conn.execute("ALTER TABLE evidence_new RENAME TO evidence;")
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.execute("PRAGMA legacy_alter_table=OFF;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+
+        fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_violations:
+            raise RuntimeError(f"Foreign key violations after evidence migration: {fk_violations}")
 
     def get_evidence_by_canonical_source_id(
         self,

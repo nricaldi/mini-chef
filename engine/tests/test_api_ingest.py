@@ -1,6 +1,7 @@
 """Boundary tests for auth, URL canonicalization, ingestion lifecycle, caching, recovery, and static SPA mount."""
 
 import asyncio
+import sqlite3
 from pathlib import Path
 
 import httpx
@@ -531,3 +532,127 @@ async def test_evidence_cache_is_partitioned_by_extraction_mode(tmp_path: Path) 
             )
             assert (await poll_job(client, r3.json()["job_id"], headers=GF_HEADERS))["status"] == "succeeded"
             assert real_adapter.extract_calls == 1
+
+
+def test_init_db_migrates_legacy_evidence_table_preserving_ids(tmp_path: Path) -> None:
+    db_path = tmp_path / "engine.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE evidence (
+                id TEXT PRIMARY KEY,
+                canonical_source_id TEXT UNIQUE NOT NULL,
+                platform TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                transcript TEXT NOT NULL DEFAULT '',
+                ocr_text TEXT NOT NULL DEFAULT '',
+                thumbnail_url TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                evidence_id TEXT NOT NULL REFERENCES evidence(id),
+                type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO evidence VALUES (
+                'ev-legacy-1',
+                'ig_reel:Legacy1',
+                'instagram_reel',
+                'https://www.instagram.com/reel/Legacy1/',
+                'Legacy Pasta',
+                '',
+                '',
+                '',
+                'https://cdn.example.com/mock/Legacy1.jpg',
+                '2026-01-01T00:00:00.000000Z'
+            );
+            INSERT INTO items VALUES (
+                'item-legacy-1',
+                'ev-legacy-1',
+                'recipe',
+                'Legacy Pasta',
+                '',
+                '{"title":"Legacy Pasta","summary":"","ingredients":[{"item":"pasta"}],"steps":[{"step_number":1,"instruction":"Boil."}],"tools":[],"tags":[],"missing_information":[],"confidence":"high"}',
+                'ready',
+                'nico',
+                '2026-01-01T00:00:00.000000Z',
+                '2026-01-01T00:00:00.000000Z'
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    db = Database(db_path)
+    db.init_db()
+
+    check_conn = sqlite3.connect(db_path)
+    try:
+        assert check_conn.execute("PRAGMA foreign_key_check;").fetchall() == []
+    finally:
+        check_conn.close()
+
+    migrated_mock = db.get_evidence_by_canonical_source_id(
+        "ig_reel:Legacy1",
+        extraction_mode="mock",
+    )
+    assert migrated_mock is not None
+    assert migrated_mock.id == "ev-legacy-1"
+
+    item = db.get_item("item-legacy-1")
+    assert item is not None
+    assert item.title == "Legacy Pasta"
+
+    real_ev = db.upsert_evidence(
+        EvidenceRecord(
+            id="ev-legacy-real-1",
+            canonical_source_id="ig_reel:Legacy1",
+            platform="instagram_reel",
+            extraction_mode="real",
+            source_url="https://www.instagram.com/reel/Legacy1/",
+            created_at="2026-01-02T00:00:00.000000Z",
+        )
+    )
+    assert real_ev.id == "ev-legacy-real-1"
+    assert db.get_evidence_by_canonical_source_id("ig_reel:Legacy1", extraction_mode="mock") is not None
+    assert db.get_evidence_by_canonical_source_id("ig_reel:Legacy1", extraction_mode="real") is not None
+
+
+async def test_idempotency_key_conflict_for_different_reel_returns_409(
+    client: httpx.AsyncClient,
+) -> None:
+    first = await client.post(
+        "/v1/ingest",
+        json={"url": "https://www.instagram.com/reel/FirstReel1/"},
+        headers={**NICO_HEADERS, "Idempotency-Key": "k1"},
+    )
+    assert first.status_code == 202
+    first_job_id = first.json()["job_id"]
+
+    same_canonical = await client.post(
+        "/v1/ingest",
+        json={"url": "https://www.instagram.com/reel/FirstReel1/?igsh=dup"},
+        headers={**NICO_HEADERS, "Idempotency-Key": "k1"},
+    )
+    assert same_canonical.status_code == 202
+    assert same_canonical.json()["job_id"] == first_job_id
+
+    conflict = await client.post(
+        "/v1/ingest",
+        json={"url": "https://www.instagram.com/reel/SecondReel2/"},
+        headers={**NICO_HEADERS, "Idempotency-Key": "k1"},
+    )
+    assert conflict.status_code == 409
+
+    await poll_job(client, first_job_id, headers=NICO_HEADERS)

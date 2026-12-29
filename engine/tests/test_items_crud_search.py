@@ -230,3 +230,41 @@ async def test_get_patch_revisions_fts_sync_and_delete(
     assert (
         await client.get("/v1/items", params={"q": "sichuan"}, headers=NICO_HEADERS)
     ).json()["items"] == []
+
+
+async def test_empty_or_noop_patch_does_not_clear_needs_review_or_add_revision(
+    engine_app: FastAPI,
+    client: httpx.AsyncClient,
+) -> None:
+    submit = await client.post(
+        "/v1/ingest",
+        json={"url": "https://www.instagram.com/reel/Noop_review_01/"},
+        headers=NICO_HEADERS,
+    )
+    job = await poll_job(client, submit.json()["job_id"])
+    item_id = job["item_id"]
+    assert item_id is not None
+
+    detail = (await client.get(f"/v1/items/{item_id}", headers=NICO_HEADERS)).json()
+    assert detail["status"] == "needs_review"
+
+    db: Database = engine_app.state.db
+    assert len(db.list_item_revisions(item_id)) == 1
+
+    empty_patch = await client.patch(f"/v1/items/{item_id}", json={}, headers=GF_HEADERS)
+    assert empty_patch.status_code == 200
+    assert empty_patch.json()["status"] == "needs_review"
+    assert len(db.list_item_revisions(item_id)) == 1
+
+    same_patch = await client.patch(
+        f"/v1/items/{item_id}",
+        json={
+            "title": detail["title"],
+            "summary": detail["summary"],
+            "payload": detail["payload"],
+        },
+        headers=GF_HEADERS,
+    )
+    assert same_patch.status_code == 200
+    assert same_patch.json()["status"] == "needs_review"
+    assert len(db.list_item_revisions(item_id)) == 1

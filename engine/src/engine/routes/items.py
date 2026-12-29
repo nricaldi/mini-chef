@@ -77,6 +77,8 @@ async def update_item(
         updates["summary"] = body.summary
 
     new_payload = base_payload.model_copy(update=updates) if updates else base_payload
+    if new_payload == existing.payload:
+        return existing
     new_status = compute_edited_recipe_status(new_payload)
 
     updated = db.update_item(

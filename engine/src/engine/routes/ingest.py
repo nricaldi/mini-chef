@@ -12,10 +12,26 @@ from engine.models import (
     IngestResponse,
     JobResponse,
     JobsListResponse,
+    TargetType,
 )
 from engine.worker import JobWorker
 
 router = APIRouter()
+
+
+def _assert_idempotent_match(
+    existing: JobResponse,
+    canonical_source_id: str,
+    target_type: TargetType,
+) -> None:
+    if (
+        existing.canonical_source_id != canonical_source_id
+        or existing.target_type != target_type
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Idempotency key was already used for a different ingest request.",
+        )
 
 
 @router.get("/health", response_model=HealthResponse, tags=["system"])
@@ -58,6 +74,11 @@ async def submit_ingest(
     if effective_key is not None:
         existing = db.get_job_by_idempotency_key(current_user, effective_key)
         if existing is not None:
+            _assert_idempotent_match(
+                existing,
+                canonical_source.canonical_source_id,
+                body.target_type,
+            )
             return IngestResponse(
                 job_id=existing.id,
                 status=existing.status,
@@ -73,6 +94,12 @@ async def submit_ingest(
     )
     if created:
         await worker.enqueue(job.id)
+    elif effective_key is not None:
+        _assert_idempotent_match(
+            job,
+            canonical_source.canonical_source_id,
+            body.target_type,
+        )
 
     return IngestResponse(
         job_id=job.id,
