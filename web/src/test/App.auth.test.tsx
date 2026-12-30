@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { API_KEY_STORAGE_KEY } from "../api/client";
-import { extractRequestInfo, jsonResponse, makeItemSummary } from "./fixtures";
+import { extractRequestInfo, jsonResponse, makeDeferred, makeItemSummary } from "./fixtures";
 
 describe("Household key sign-in and session validation", () => {
   it("shows an invalid key error on 401 and does not save the key", async () => {
@@ -188,5 +188,84 @@ describe("Household key sign-in and session validation", () => {
       );
     });
     expect(await screen.findByLabelText("Household key")).toBeInTheDocument();
+  });
+
+  it("ignores a pending bootstrap /v1/me response after another tab clears the key", async () => {
+    window.localStorage.setItem(API_KEY_STORAGE_KEY, "nico-key");
+    const bootstrapDeferred = makeDeferred<Response>();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/me") {
+        return bootstrapDeferred.promise;
+      }
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<App />);
+    expect(screen.getByText("Opening your cookbook...")).toBeInTheDocument();
+
+    act(() => {
+      window.localStorage.removeItem(API_KEY_STORAGE_KEY);
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: API_KEY_STORAGE_KEY,
+          newValue: null,
+        }),
+      );
+    });
+    expect(screen.getByLabelText("Household key")).toBeInTheDocument();
+
+    await act(async () => {
+      bootstrapDeferred.resolve(jsonResponse({ user: "nico" }));
+      await Promise.resolve();
+    });
+    expect(screen.getByLabelText("Household key")).toBeInTheDocument();
+    expect(screen.queryByText("nico")).not.toBeInTheDocument();
+    expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBeNull();
+  });
+
+  it("ignores a late manual sign-in response after another tab switches the stored key", async () => {
+    const user = userEvent.setup();
+    const manualDeferred = makeDeferred<Response>();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/me") {
+        const key = req.headers.get("X-API-Key");
+        if (key === "manual-nico-key") {
+          return manualDeferred.promise;
+        }
+        if (key === "other-tab-gf-key") {
+          return jsonResponse({ user: "gf" });
+        }
+      }
+      if (req.url.pathname === "/v1/items") return jsonResponse({ items: [] });
+      if (req.url.pathname === "/v1/jobs") return jsonResponse({ jobs: [] });
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<App />);
+    await user.type(screen.getByLabelText("Household key"), "manual-nico-key");
+    await user.click(screen.getByRole("button", { name: "Unlock Cookbook" }));
+
+    act(() => {
+      window.localStorage.setItem(API_KEY_STORAGE_KEY, "other-tab-gf-key");
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: API_KEY_STORAGE_KEY,
+          newValue: "other-tab-gf-key",
+        }),
+      );
+    });
+    expect(await screen.findByText("gf")).toBeInTheDocument();
+
+    await act(async () => {
+      manualDeferred.resolve(jsonResponse({ user: "nico" }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("gf")).toBeInTheDocument();
+    expect(screen.queryByText("nico")).not.toBeInTheDocument();
+    expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBe("other-tab-gf-key");
   });
 });

@@ -261,4 +261,131 @@ describe("Reel URL import and live progress polling", () => {
     });
     expect(listPollCount).toBe(settledListPolls);
   });
+
+  it("keeps polling active list jobs when detail lookups for one missing job repeatedly fail", async () => {
+    vi.useFakeTimers();
+    let listPollCount = 0;
+    let detailAttempts = 0;
+    let itemsFetchCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/items") {
+        itemsFetchCount += 1;
+        return jsonResponse({
+          items:
+            itemsFetchCount >= 2
+              ? [makeItemSummary({ id: "item-healthy", title: "Healthy Job Recipe" })]
+              : [],
+        });
+      }
+      if (req.url.pathname === "/v1/jobs") {
+        listPollCount += 1;
+        if (listPollCount === 1) {
+          return jsonResponse({
+            jobs: [
+              makeJobResponse({ id: "job-missing", status: "running", stage: "fetching_media" }),
+              makeJobResponse({ id: "job-healthy", status: "running", stage: "transcribing" }),
+            ],
+          });
+        }
+        if (listPollCount <= 7) {
+          return jsonResponse({
+            jobs: [
+              makeJobResponse({ id: "job-healthy", status: "running", stage: "extracting" }),
+            ],
+          });
+        }
+        return jsonResponse({
+          jobs: [
+            makeJobResponse({
+              id: "job-healthy",
+              status: "succeeded",
+              stage: "done",
+              item_id: "item-healthy",
+            }),
+          ],
+        });
+      }
+      if (req.url.pathname === "/v1/jobs/job-missing") {
+        detailAttempts += 1;
+        return jsonResponse({ detail: "Temporary failure" }, 500);
+      }
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<CookbookShell user="nico" onSignOut={() => {}} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Listening to audio...")).toBeInTheDocument();
+
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+    }
+    expect(detailAttempts).toBe(5);
+    expect(screen.getByText("Building recipe...")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(screen.getByText("Healthy Job Recipe")).toBeInTheDocument();
+  });
+
+  it("retains a failed job recovered via detail lookup across polls until dismissed", async () => {
+    vi.useFakeTimers();
+    let listPollCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/items") return jsonResponse({ items: [] });
+      if (req.url.pathname === "/v1/jobs") {
+        listPollCount += 1;
+        if (listPollCount === 1) {
+          return jsonResponse({
+            jobs: [
+              makeJobResponse({ id: "job-fail-missing", status: "running", stage: "fetching_media" }),
+              makeJobResponse({ id: "job-still-active", status: "running", stage: "transcribing" }),
+            ],
+          });
+        }
+        return jsonResponse({
+          jobs: [
+            makeJobResponse({ id: "job-still-active", status: "running", stage: "extracting" }),
+          ],
+        });
+      }
+      if (req.url.pathname === "/v1/jobs/job-fail-missing") {
+        return jsonResponse(
+          makeJobResponse({
+            id: "job-fail-missing",
+            status: "failed",
+            stage: "failed",
+            error_message: "Recovered failure alert",
+          }),
+        );
+      }
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<CookbookShell user="nico" onSignOut={() => {}} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(screen.getByText("Recovered failure alert")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(screen.getByText("Recovered failure alert")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss failed import" }));
+    expect(screen.queryByText("Recovered failure alert")).not.toBeInTheDocument();
+  });
 });

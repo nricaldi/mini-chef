@@ -19,6 +19,7 @@ interface UseImportJobsOptions {
 
 export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
   const [jobs, setJobs] = useState<JobResponse[]>([]);
+  const [recoveredFailedJobs, setRecoveredFailedJobs] = useState<JobResponse[]>([]);
   const [dismissedFailedIds, setDismissedFailedIds] = useState<Set<string>>(() => new Set());
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -33,7 +34,8 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollControllerRef = useRef<AbortController | null>(null);
   const jobsSeqRef = useRef(0);
-  const consecutivePollErrorsRef = useRef(0);
+  const consecutiveListErrorsRef = useRef(0);
+  const detailErrorsByJobRef = useRef<Map<string, number>>(new Map());
 
   const clearPollTimer = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -65,10 +67,10 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
       }
 
       if (!response.ok || !data) {
-        consecutivePollErrorsRef.current += 1;
+        consecutiveListErrorsRef.current += 1;
         if (
           trackedActiveJobIdsRef.current.size > 0 &&
-          consecutivePollErrorsRef.current < MAX_CONSECUTIVE_POLL_ERRORS
+          consecutiveListErrorsRef.current < MAX_CONSECUTIVE_POLL_ERRORS
         ) {
           pollTimerRef.current = setTimeout(() => {
             void pollJobsNow();
@@ -81,13 +83,21 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
         return;
       }
 
+      const hadListError = consecutiveListErrorsRef.current > 0;
+      consecutiveListErrorsRef.current = 0;
+
       const mergedJobs = [...data.jobs];
       const returnedIds = new Set(data.jobs.map((job) => job.id));
+      for (const id of returnedIds) {
+        detailErrorsByJobRef.current.delete(id);
+      }
+
       const missingTrackedIds = Array.from(trackedActiveJobIdsRef.current).filter(
         (id) => !returnedIds.has(id),
       );
-      let missingPollError: string | null = null;
-      let missingHasTransientFailure = false;
+      const newlyRecoveredFailures: JobResponse[] = [];
+      let detailExhaustedError: string | null = null;
+      let hasPendingDetailRetry = false;
 
       if (missingTrackedIds.length > 0) {
         const missingResults = await Promise.all(
@@ -108,9 +118,16 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
         for (const entry of missingResults) {
           if (entry.threw) {
             if (!isAbortError(entry.err)) {
-              missingHasTransientFailure = true;
-              missingPollError =
-                "Could not check import progress. Check your connection and retry.";
+              const failures = (detailErrorsByJobRef.current.get(entry.jobId) ?? 0) + 1;
+              if (failures >= MAX_CONSECUTIVE_POLL_ERRORS) {
+                trackedActiveJobIdsRef.current.delete(entry.jobId);
+                detailErrorsByJobRef.current.delete(entry.jobId);
+                detailExhaustedError =
+                  "Could not check import progress. Check your connection and retry.";
+              } else {
+                detailErrorsByJobRef.current.set(entry.jobId, failures);
+                hasPendingDetailRetry = true;
+              }
             }
             continue;
           }
@@ -120,18 +137,30 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
             return;
           }
           if (jobResponse.ok && jobData) {
+            detailErrorsByJobRef.current.delete(entry.jobId);
             mergedJobs.push(jobData);
+            if (jobData.status === "failed") {
+              newlyRecoveredFailures.push(jobData);
+            }
             continue;
           }
           if (jobResponse.status === 404) {
             trackedActiveJobIdsRef.current.delete(entry.jobId);
+            detailErrorsByJobRef.current.delete(entry.jobId);
             continue;
           }
-          missingHasTransientFailure = true;
-          missingPollError = extractApiErrorMessage(
-            jobApiError,
-            "Could not check import progress right now.",
-          );
+          const failures = (detailErrorsByJobRef.current.get(entry.jobId) ?? 0) + 1;
+          if (failures >= MAX_CONSECUTIVE_POLL_ERRORS) {
+            trackedActiveJobIdsRef.current.delete(entry.jobId);
+            detailErrorsByJobRef.current.delete(entry.jobId);
+            detailExhaustedError = extractApiErrorMessage(
+              jobApiError,
+              "Could not check import progress right now.",
+            );
+          } else {
+            detailErrorsByJobRef.current.set(entry.jobId, failures);
+            hasPendingDetailRetry = true;
+          }
         }
       }
 
@@ -153,31 +182,27 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
       }
 
       setJobs(mergedJobs);
+      if (newlyRecoveredFailures.length > 0) {
+        setRecoveredFailedJobs((prev) => {
+          const next = new Map(prev.map((job) => [job.id, job]));
+          for (const failed of newlyRecoveredFailures) {
+            next.set(failed.id, failed);
+          }
+          return Array.from(next.values());
+        });
+      }
 
       if (shouldRefreshCookbook) {
         onJobSucceededRef.current();
       }
 
-      if (missingHasTransientFailure) {
-        consecutivePollErrorsRef.current += 1;
-        if (
-          trackedActiveJobIdsRef.current.size > 0 &&
-          consecutivePollErrorsRef.current < MAX_CONSECUTIVE_POLL_ERRORS
-        ) {
-          setPollError(null);
-          pollTimerRef.current = setTimeout(() => {
-            void pollJobsNow();
-          }, POLL_INTERVAL_MS);
-          return;
-        }
-        setPollError(missingPollError);
-        return;
+      if (detailExhaustedError !== null) {
+        setPollError(detailExhaustedError);
+      } else if (hadListError) {
+        setPollError(null);
       }
 
-      consecutivePollErrorsRef.current = 0;
-      setPollError(null);
-
-      if (hasActive) {
+      if (hasActive || hasPendingDetailRetry) {
         pollTimerRef.current = setTimeout(() => {
           void pollJobsNow();
         }, POLL_INTERVAL_MS);
@@ -186,10 +211,10 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
       if (!isMountedRef.current || controller.signal.aborted || isAbortError(err) || seq !== jobsSeqRef.current) {
         return;
       }
-      consecutivePollErrorsRef.current += 1;
+      consecutiveListErrorsRef.current += 1;
       if (
         trackedActiveJobIdsRef.current.size > 0 &&
-        consecutivePollErrorsRef.current < MAX_CONSECUTIVE_POLL_ERRORS
+        consecutiveListErrorsRef.current < MAX_CONSECUTIVE_POLL_ERRORS
       ) {
         pollTimerRef.current = setTimeout(() => {
           void pollJobsNow();
@@ -247,7 +272,7 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
           } else if (data.status === "succeeded") {
             onJobSucceededRef.current();
           }
-          consecutivePollErrorsRef.current = 0;
+          consecutiveListErrorsRef.current = 0;
           setPollError(null);
           void pollJobsNow();
           return true;
@@ -282,10 +307,12 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
       next.add(jobId);
       return next;
     });
+    setRecoveredFailedJobs((prev) => prev.filter((job) => job.id !== jobId));
   }, []);
 
   const retryPoll = useCallback(() => {
-    consecutivePollErrorsRef.current = 0;
+    consecutiveListErrorsRef.current = 0;
+    detailErrorsByJobRef.current.clear();
     setPollError(null);
     void pollJobsNow();
   }, [pollJobsNow]);
@@ -295,13 +322,20 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
     [jobs],
   );
 
-  const failedJobs = useMemo(
-    () =>
-      jobs.filter(
-        (job) => job.status === "failed" && !dismissedFailedIds.has(job.id),
-      ),
-    [jobs, dismissedFailedIds],
-  );
+  const failedJobs = useMemo(() => {
+    const byId = new Map<string, JobResponse>();
+    for (const job of jobs) {
+      if (job.status === "failed" && !dismissedFailedIds.has(job.id)) {
+        byId.set(job.id, job);
+      }
+    }
+    for (const job of recoveredFailedJobs) {
+      if (!byId.has(job.id) && !dismissedFailedIds.has(job.id)) {
+        byId.set(job.id, job);
+      }
+    }
+    return Array.from(byId.values());
+  }, [jobs, recoveredFailedJobs, dismissedFailedIds]);
 
   return {
     activeJobs,

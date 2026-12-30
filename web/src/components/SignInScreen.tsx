@@ -1,21 +1,35 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { ChefHat, Eye, EyeOff, KeyRound, Loader2 } from "lucide-react";
 import {
   extractApiErrorMessage,
   fetchMe,
+  isAbortError,
   isValidAsciiHeaderValue,
 } from "../api/client";
 
 interface SignInScreenProps {
   sessionNotice?: string | null;
-  onSignedIn: (user: string, apiKey: string) => void;
+  getSessionEpoch: () => number;
+  onSignedIn: (user: string, apiKey: string, startedEpoch: number) => void;
 }
 
-export function SignInScreen({ sessionNotice, onSignedIn }: SignInScreenProps) {
+export function SignInScreen({
+  sessionNotice,
+  getSessionEpoch,
+  onSignedIn,
+}: SignInScreenProps) {
   const [keyInput, setKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const submitControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      submitControllerRef.current?.abort();
+      submitControllerRef.current = null;
+    };
+  }, []);
 
   const trimmedInput = keyInput.trim();
 
@@ -30,13 +44,25 @@ export function SignInScreen({ sessionNotice, onSignedIn }: SignInScreenProps) {
       return;
     }
 
+    submitControllerRef.current?.abort();
+    const controller = new AbortController();
+    submitControllerRef.current = controller;
+    const startedEpoch = getSessionEpoch();
+
     setIsSubmitting(true);
     setError(null);
 
     try {
-      const { data, error: apiError, response } = await fetchMe({ apiKey: trimmedInput });
+      const { data, error: apiError, response } = await fetchMe({
+        apiKey: trimmedInput,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || startedEpoch !== getSessionEpoch()) {
+        return;
+      }
+
       if (response.ok && data?.user) {
-        onSignedIn(data.user, trimmedInput);
+        onSignedIn(data.user, trimmedInput, startedEpoch);
         return;
       }
 
@@ -51,10 +77,22 @@ export function SignInScreen({ sessionNotice, onSignedIn }: SignInScreenProps) {
           "Could not reach Mini Chef. Check your connection and try again.",
         ),
       );
-    } catch {
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        startedEpoch !== getSessionEpoch()
+      ) {
+        return;
+      }
       setError("Could not reach Mini Chef. Check your connection and try again.");
     } finally {
-      setIsSubmitting(false);
+      if (submitControllerRef.current === controller) {
+        submitControllerRef.current = null;
+      }
+      if (!controller.signal.aborted && startedEpoch === getSessionEpoch()) {
+        setIsSubmitting(false);
+      }
     }
   }
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChefHat, Loader2, RefreshCw } from "lucide-react";
 import {
   API_KEY_STORAGE_KEY,
@@ -29,17 +29,28 @@ export default function App() {
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
 
+  const sessionEpochRef = useRef(0);
+  const bootstrapControllerRef = useRef<AbortController | null>(null);
+
+  const invalidateInFlightSession = useCallback(() => {
+    sessionEpochRef.current += 1;
+    bootstrapControllerRef.current?.abort();
+    bootstrapControllerRef.current = null;
+  }, []);
+
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      invalidateInFlightSession();
       setActiveSessionKey(null);
       setSessionNotice("Your household key is no longer valid. Please sign in again.");
       setSession({ status: "signed_out" });
     });
     return () => {
+      invalidateInFlightSession();
       setUnauthorizedHandler(null);
       setActiveSessionKey(null);
     };
-  }, []);
+  }, [invalidateInFlightSession]);
 
   useEffect(() => {
     function handleStorageChange(event: StorageEvent) {
@@ -48,12 +59,14 @@ export default function App() {
       }
       const nextKey = getStoredApiKey();
       if (!nextKey) {
+        invalidateInFlightSession();
         setActiveSessionKey(null);
         setSessionNotice(null);
         setSession({ status: "signed_out" });
         return;
       }
       if (nextKey !== getActiveSessionKey()) {
+        invalidateInFlightSession();
         setActiveSessionKey(null);
         setSessionNotice(null);
         setBootstrapAttempt((prev) => prev + 1);
@@ -64,17 +77,19 @@ export default function App() {
     return () => {
       window.removeEventListener("storage", handleStorageChange);
     };
-  }, []);
+  }, [invalidateInFlightSession]);
 
   useEffect(() => {
     const storedKey = getStoredApiKey();
     if (!storedKey) {
+      invalidateInFlightSession();
       setActiveSessionKey(null);
       setSession({ status: "signed_out" });
       return;
     }
 
     if (!isValidAsciiHeaderValue(storedKey)) {
+      invalidateInFlightSession();
       setActiveSessionKey(null);
       clearStoredApiKey();
       setSessionNotice("Saved household key was rejected. Please sign in again.");
@@ -83,6 +98,8 @@ export default function App() {
     }
 
     const controller = new AbortController();
+    const epoch = ++sessionEpochRef.current;
+    bootstrapControllerRef.current = controller;
     setActiveSessionKey(null);
     setSession({ status: "checking" });
 
@@ -92,11 +109,14 @@ export default function App() {
           apiKey: storedKey,
           signal: controller.signal,
         });
-        if (controller.signal.aborted) {
+        if (controller.signal.aborted || epoch !== sessionEpochRef.current) {
           return;
         }
 
         if (response.ok && data?.user) {
+          if (getStoredApiKey() !== storedKey) {
+            return;
+          }
           setActiveSessionKey(storedKey);
           setSessionNotice(null);
           setSession({ status: "signed_in", user: data.user });
@@ -121,7 +141,11 @@ export default function App() {
           ),
         });
       } catch (error) {
-        if (controller.signal.aborted || isAbortError(error)) {
+        if (
+          controller.signal.aborted ||
+          epoch !== sessionEpochRef.current ||
+          isAbortError(error)
+        ) {
           return;
         }
         setSession({
@@ -133,22 +157,34 @@ export default function App() {
 
     return () => {
       controller.abort();
+      if (bootstrapControllerRef.current === controller) {
+        bootstrapControllerRef.current = null;
+      }
     };
-  }, [bootstrapAttempt]);
+  }, [bootstrapAttempt, invalidateInFlightSession]);
 
-  const handleSignedIn = useCallback((user: string, apiKey: string) => {
-    setStoredApiKey(apiKey);
-    setActiveSessionKey(apiKey);
-    setSessionNotice(null);
-    setSession({ status: "signed_in", user });
-  }, []);
+  const getSessionEpoch = useCallback(() => sessionEpochRef.current, []);
+
+  const handleSignedIn = useCallback(
+    (user: string, apiKey: string, startedEpoch: number) => {
+      if (startedEpoch !== sessionEpochRef.current) {
+        return;
+      }
+      setStoredApiKey(apiKey);
+      setActiveSessionKey(apiKey);
+      setSessionNotice(null);
+      setSession({ status: "signed_in", user });
+    },
+    [],
+  );
 
   const handleSignOut = useCallback(() => {
+    invalidateInFlightSession();
     setActiveSessionKey(null);
     clearStoredApiKey();
     setSessionNotice(null);
     setSession({ status: "signed_out" });
-  }, []);
+  }, [invalidateInFlightSession]);
 
   if (session.status === "checking") {
     return (
@@ -198,7 +234,13 @@ export default function App() {
   }
 
   if (session.status === "signed_out") {
-    return <SignInScreen sessionNotice={sessionNotice} onSignedIn={handleSignedIn} />;
+    return (
+      <SignInScreen
+        sessionNotice={sessionNotice}
+        getSessionEpoch={getSessionEpoch}
+        onSignedIn={handleSignedIn}
+      />
+    );
   }
 
   return <CookbookShell user={session.user} onSignOut={handleSignOut} />;
