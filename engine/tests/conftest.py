@@ -14,6 +14,23 @@ from engine.main import create_app
 NICO_HEADERS = {"X-API-Key": "dev-nico-key"}
 GF_HEADERS = {"X-API-Key": "dev-gf-key"}
 
+_ISOLATED_ENV_VARS = (
+    "MOCK_EXTRACTION",
+    "MOCK_ADAPTER",
+    "MOCK_EXTRACTOR",
+    "LLM_BASE_URL",
+    "LLM_MODEL",
+    "LLM_API_KEY",
+    "LLM_TIMEOUT_SECONDS",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_llm_and_mock_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent caller shell LLM/mock env vars from leaking into offline tests."""
+    for var in _ISOLATED_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
 
 def make_settings(tmp_path: Path, **overrides: object) -> Settings:
     defaults: dict[str, object] = {

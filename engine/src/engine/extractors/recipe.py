@@ -263,13 +263,8 @@ class RecipeExtractor:
         *,
         llm_client: StructuredLLMClient | None = None,
     ) -> None:
-        self._settings = settings
         self._llm_client = llm_client or StructuredLLMClient.from_settings(settings)
         self._json_schema = _build_recipe_json_schema()
-
-    @property
-    def llm_client(self) -> StructuredLLMClient:
-        return self._llm_client
 
     async def extract(self, evidence: EvidenceRecord) -> RecipePayload:
         if not _has_usable_evidence(evidence):
