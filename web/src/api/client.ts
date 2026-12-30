@@ -59,6 +59,7 @@ function resolveBaseUrl(): string {
 
 export const apiClient = createClient<paths>({
   baseUrl: resolveBaseUrl(),
+  fetch: (input: Request) => globalThis.fetch(input),
 });
 
 const authMiddleware: Middleware = {
