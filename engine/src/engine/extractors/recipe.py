@@ -222,6 +222,16 @@ def _format_validation_error(exc: ValidationError) -> str:
     return "; ".join(parts)
 
 
+def _build_recipe_json_schema() -> dict[str, Any]:
+    schema = RecipePayload.model_json_schema()
+    required = list(schema.get("required", []))
+    for field in ("title", "ingredients", "steps"):
+        if field not in required:
+            required.append(field)
+    schema["required"] = required
+    return schema
+
+
 def _parse_and_validate_payload(raw_text: str) -> tuple[RecipePayload | None, str | None]:
     try:
         parsed = json.loads(raw_text)
@@ -230,6 +240,10 @@ def _parse_and_validate_payload(raw_text: str) -> tuple[RecipePayload | None, st
 
     if not isinstance(parsed, dict):
         return None, f"Expected a JSON object at top level, got {type(parsed).__name__}."
+
+    missing_required = [field for field in ("ingredients", "steps") if field not in parsed]
+    if missing_required:
+        return None, f"Missing required field(s): {', '.join(missing_required)}"
 
     normalized = _normalize_raw_payload(parsed)
     try:
@@ -251,7 +265,7 @@ class RecipeExtractor:
     ) -> None:
         self._settings = settings
         self._llm_client = llm_client or StructuredLLMClient.from_settings(settings)
-        self._json_schema = RecipePayload.model_json_schema()
+        self._json_schema = _build_recipe_json_schema()
 
     @property
     def llm_client(self) -> StructuredLLMClient:

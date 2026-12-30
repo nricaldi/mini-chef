@@ -192,13 +192,33 @@ async def test_validation_retry_recovers_from_malformed_json(tmp_path: Path) -> 
     assert "Invalid JSON" in retry_messages[-1]["content"]
 
 
-async def test_validation_retry_recovers_from_schema_error(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("bad_payload", "expected_error_token"),
+    [
+        (
+            {
+                **_ready_recipe_dict(),
+                "steps": [
+                    {**_ready_recipe_dict()["steps"][0], "time_seconds": "eight minutes"},
+                    _ready_recipe_dict()["steps"][1],
+                ],
+            },
+            "time_seconds",
+        ),
+        (
+            {"title": "Crispy Garlic Butter Pasta"},
+            "ingredients",
+        ),
+    ],
+)
+async def test_validation_retry_recovers_from_schema_error(
+    tmp_path: Path,
+    bad_payload: dict[str, Any],
+    expected_error_token: str,
+) -> None:
     recorded: list[dict[str, Any]] = []
-    invalid_schema_payload = _ready_recipe_dict()
-    invalid_schema_payload["steps"][0]["time_seconds"] = "eight minutes"
-
     client = _ollama_sequence_client(
-        [json.dumps(invalid_schema_payload), json.dumps(_ready_recipe_dict())],
+        [json.dumps(bad_payload), json.dumps(_ready_recipe_dict())],
         recorded_bodies=recorded,
     )
     extractor = RecipeExtractor(make_settings(tmp_path, mock_extractor=False), llm_client=client)
@@ -207,7 +227,8 @@ async def test_validation_retry_recovers_from_schema_error(tmp_path: Path) -> No
 
     assert payload.steps[0].time_seconds == 480
     assert len(recorded) == 2
-    assert "time_seconds" in recorded[1]["messages"][-1]["content"]
+    assert set(recorded[0]["format"]["required"]) >= {"title", "ingredients", "steps"}
+    assert expected_error_token in recorded[1]["messages"][-1]["content"]
 
 
 async def test_validation_retry_raises_after_second_failure(tmp_path: Path) -> None:

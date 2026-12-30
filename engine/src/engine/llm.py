@@ -46,6 +46,7 @@ def _to_strict_openai_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
     def _walk(node: Any) -> None:
         if isinstance(node, dict):
+            node.pop("default", None)
             if node.get("type") == "object" and isinstance(node.get("properties"), dict):
                 node["additionalProperties"] = False
                 node["required"] = list(node["properties"].keys())
@@ -87,7 +88,6 @@ class StructuredLLMClient:
         api_key: str = "",
         timeout_seconds: float = 120.0,
         transport: httpx.AsyncBaseTransport | None = None,
-        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._base_url = base_url.strip().rstrip("/")
         self._model = model.strip()
@@ -97,7 +97,6 @@ class StructuredLLMClient:
             raise ValueError("timeout_seconds must be a positive finite number.")
         self._timeout_seconds = timeout
         self._transport = transport
-        self._http_client = http_client
 
     @classmethod
     def from_settings(
@@ -105,7 +104,6 @@ class StructuredLLMClient:
         settings: Settings,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
-        http_client: httpx.AsyncClient | None = None,
     ) -> "StructuredLLMClient":
         return cls(
             base_url=settings.llm_base_url,
@@ -113,7 +111,6 @@ class StructuredLLMClient:
             api_key=settings.llm_api_key,
             timeout_seconds=settings.llm_timeout_seconds,
             transport=transport,
-            http_client=http_client,
         )
 
     @property
@@ -231,23 +228,15 @@ class StructuredLLMClient:
         )
 
         try:
-            if self._http_client is not None:
-                response = await self._http_client.post(
+            async with httpx.AsyncClient(
+                timeout=self._timeout_seconds,
+                transport=self._transport,
+            ) as client:
+                response = await client.post(
                     endpoint,
                     headers=headers,
                     json=payload,
-                    timeout=self._timeout_seconds,
                 )
-            else:
-                async with httpx.AsyncClient(
-                    timeout=self._timeout_seconds,
-                    transport=self._transport,
-                ) as client:
-                    response = await client.post(
-                        endpoint,
-                        headers=headers,
-                        json=payload,
-                    )
         except httpx.TimeoutException as exc:
             raise LLMConnectionError(
                 f"LLM request timed out after {self._timeout_seconds:g}s."

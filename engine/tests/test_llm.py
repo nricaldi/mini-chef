@@ -144,6 +144,17 @@ async def test_openai_compat_with_api_key_appends_v1_and_sets_bearer_and_strict_
     assert strict_schema["additionalProperties"] is False
     assert set(strict_schema["required"]) == set(strict_schema["properties"].keys())
     assert strict_schema["$defs"]["Ingredient"]["additionalProperties"] is False
+
+    def _assert_no_default(node: Any) -> None:
+        if isinstance(node, dict):
+            assert "default" not in node
+            for value in node.values():
+                _assert_no_default(value)
+        elif isinstance(node, list):
+            for item in node:
+                _assert_no_default(item)
+
+    _assert_no_default(strict_schema)
     # Caller's schema was not mutated in place.
     assert json.dumps(schema, sort_keys=True) == original_schema_snapshot
 
@@ -283,20 +294,3 @@ async def test_http_error_and_invalid_envelope_raise_llm_response_error_without_
             [{"role": "user", "content": "hi"}],
             json_schema={"type": "object"},
         )
-
-
-async def test_injected_http_client_is_reused_and_not_closed() -> None:
-    transport = httpx.MockTransport(
-        lambda _: httpx.Response(200, json={"message": {"content": '{"ok": true}'}})
-    )
-    async with httpx.AsyncClient(transport=transport) as shared_client:
-        client = StructuredLLMClient(
-            base_url="http://localhost:11434",
-            model="gemma4:e4b",
-            http_client=shared_client,
-        )
-        out1 = await client.complete_json([{"role": "user", "content": "1"}], json_schema={"type": "object"})
-        out2 = await client.complete_json([{"role": "user", "content": "2"}], json_schema={"type": "object"})
-        assert out1 == '{"ok": true}'
-        assert out2 == '{"ok": true}'
-        assert not shared_client.is_closed
