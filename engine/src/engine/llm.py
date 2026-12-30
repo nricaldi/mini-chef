@@ -44,19 +44,38 @@ def _to_strict_openai_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of a JSON schema compatible with OpenAI strict json_schema mode."""
     result = deepcopy(schema)
 
-    def _walk(node: Any) -> None:
-        if isinstance(node, dict):
-            node.pop("default", None)
-            if node.get("type") == "object" and isinstance(node.get("properties"), dict):
-                node["additionalProperties"] = False
-                node["required"] = list(node["properties"].keys())
-            for value in node.values():
-                _walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                _walk(item)
+    def _walk_schema(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        node.pop("default", None)
+        properties = node.get("properties")
+        if node.get("type") == "object" and isinstance(properties, dict):
+            node["additionalProperties"] = False
+            node["required"] = list(properties.keys())
+        if isinstance(properties, dict):
+            for prop_schema in properties.values():
+                _walk_schema(prop_schema)
+        for defs_key in ("$defs", "definitions"):
+            defs = node.get(defs_key)
+            if isinstance(defs, dict):
+                for def_schema in defs.values():
+                    _walk_schema(def_schema)
+        items = node.get("items")
+        if isinstance(items, dict):
+            _walk_schema(items)
+        elif isinstance(items, list):
+            for item_schema in items:
+                _walk_schema(item_schema)
+        for combiner in ("anyOf", "oneOf", "allOf", "prefixItems"):
+            branches = node.get(combiner)
+            if isinstance(branches, list):
+                for branch in branches:
+                    _walk_schema(branch)
+        additional = node.get("additionalProperties")
+        if isinstance(additional, dict):
+            _walk_schema(additional)
 
-    _walk(result)
+    _walk_schema(result)
     return result
 
 

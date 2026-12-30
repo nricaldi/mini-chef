@@ -159,6 +159,44 @@ async def test_openai_compat_with_api_key_appends_v1_and_sets_bearer_and_strict_
     assert json.dumps(schema, sort_keys=True) == original_schema_snapshot
 
 
+async def test_strict_openai_schema_preserves_property_and_def_named_default() -> None:
+    captured: dict[str, Any] = {}
+    schema = {
+        "type": "object",
+        "$defs": {
+            "default": {
+                "type": "object",
+                "properties": {"label": {"type": "string", "default": "x"}},
+            }
+        },
+        "properties": {
+            "default": {"type": "string", "default": "fallback"},
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"default": "ok"}'}}]},
+        )
+
+    client = StructuredLLMClient(
+        base_url="https://api.example.com/v1",
+        model="gpt-4o-mini",
+        api_key="sk-test",
+        transport=httpx.MockTransport(handler),
+    )
+    await client.complete_json([{"role": "user", "content": "hi"}], json_schema=schema)
+
+    strict_schema = captured["body"]["response_format"]["json_schema"]["schema"]
+    assert "default" in strict_schema["properties"]
+    assert "default" not in strict_schema["properties"]["default"]
+    assert strict_schema["required"] == ["default"]
+    assert "default" in strict_schema["$defs"]
+    assert "default" not in strict_schema["$defs"]["default"]["properties"]["label"]
+
+
 async def test_openai_compat_v1_base_url_without_api_key_omits_auth_header() -> None:
     captured: dict[str, Any] = {}
 
