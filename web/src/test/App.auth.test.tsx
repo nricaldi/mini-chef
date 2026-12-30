@@ -268,4 +268,74 @@ describe("Household key sign-in and session validation", () => {
     expect(screen.queryByText("nico")).not.toBeInTheDocument();
     expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBe("other-tab-gf-key");
   });
+
+  it("does not overwrite a key written before the storage event fires", async () => {
+    const user = userEvent.setup();
+    const manualDeferred = makeDeferred<Response>();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/me") {
+        const key = req.headers.get("X-API-Key");
+        if (key === "manual-nico-key") {
+          return manualDeferred.promise;
+        }
+        if (key === "other-tab-gf-key") {
+          return jsonResponse({ user: "gf" });
+        }
+      }
+      if (req.url.pathname === "/v1/items") return jsonResponse({ items: [] });
+      if (req.url.pathname === "/v1/jobs") return jsonResponse({ jobs: [] });
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<App />);
+    await user.type(screen.getByLabelText("Household key"), "manual-nico-key");
+    await user.click(screen.getByRole("button", { name: "Unlock Cookbook" }));
+
+    window.localStorage.setItem(API_KEY_STORAGE_KEY, "other-tab-gf-key");
+
+    await act(async () => {
+      manualDeferred.resolve(jsonResponse({ user: "nico" }));
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("gf")).toBeInTheDocument();
+    expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBe("other-tab-gf-key");
+  });
+
+  it("re-enables the sign-in form if a storage clear invalidates a pending submit", async () => {
+    const user = userEvent.setup();
+    const manualDeferred = makeDeferred<Response>();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/me") {
+        return manualDeferred.promise;
+      }
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<App />);
+    await user.type(screen.getByLabelText("Household key"), "manual-key");
+    await user.click(screen.getByRole("button", { name: "Unlock Cookbook" }));
+    expect(screen.getByRole("button", { name: "Signing in..." })).toBeDisabled();
+
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: API_KEY_STORAGE_KEY,
+          newValue: null,
+        }),
+      );
+    });
+
+    await act(async () => {
+      manualDeferred.resolve(jsonResponse({ user: "nico" }));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("button", { name: "Unlock Cookbook" })).toBeEnabled();
+    expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBeNull();
+  });
 });

@@ -166,8 +166,25 @@ export default function App() {
   const getSessionEpoch = useCallback(() => sessionEpochRef.current, []);
 
   const handleSignedIn = useCallback(
-    (user: string, apiKey: string, startedEpoch: number) => {
+    (
+      user: string,
+      apiKey: string,
+      startedEpoch: number,
+      initialStoredKey: string | null,
+    ) => {
       if (startedEpoch !== sessionEpochRef.current) {
+        return;
+      }
+      const currentStored = getStoredApiKey();
+      if (currentStored !== initialStoredKey && currentStored !== apiKey) {
+        invalidateInFlightSession();
+        setActiveSessionKey(null);
+        setSessionNotice(null);
+        if (currentStored) {
+          setBootstrapAttempt((prev) => prev + 1);
+        } else {
+          setSession({ status: "signed_out" });
+        }
         return;
       }
       setStoredApiKey(apiKey);
@@ -175,7 +192,7 @@ export default function App() {
       setSessionNotice(null);
       setSession({ status: "signed_in", user });
     },
-    [],
+    [invalidateInFlightSession],
   );
 
   const handleSignOut = useCallback(() => {

@@ -3,6 +3,7 @@ import { ChefHat, Eye, EyeOff, KeyRound, Loader2 } from "lucide-react";
 import {
   extractApiErrorMessage,
   fetchMe,
+  getStoredApiKey,
   isAbortError,
   isValidAsciiHeaderValue,
 } from "../api/client";
@@ -10,7 +11,12 @@ import {
 interface SignInScreenProps {
   sessionNotice?: string | null;
   getSessionEpoch: () => number;
-  onSignedIn: (user: string, apiKey: string, startedEpoch: number) => void;
+  onSignedIn: (
+    user: string,
+    apiKey: string,
+    startedEpoch: number,
+    initialStoredKey: string | null,
+  ) => void;
 }
 
 export function SignInScreen({
@@ -48,6 +54,7 @@ export function SignInScreen({
     const controller = new AbortController();
     submitControllerRef.current = controller;
     const startedEpoch = getSessionEpoch();
+    const initialStoredKey = getStoredApiKey();
 
     setIsSubmitting(true);
     setError(null);
@@ -62,7 +69,7 @@ export function SignInScreen({
       }
 
       if (response.ok && data?.user) {
-        onSignedIn(data.user, trimmedInput, startedEpoch);
+        onSignedIn(data.user, trimmedInput, startedEpoch, initialStoredKey);
         return;
       }
 
@@ -89,8 +96,6 @@ export function SignInScreen({
     } finally {
       if (submitControllerRef.current === controller) {
         submitControllerRef.current = null;
-      }
-      if (!controller.signal.aborted && startedEpoch === getSessionEpoch()) {
         setIsSubmitting(false);
       }
     }

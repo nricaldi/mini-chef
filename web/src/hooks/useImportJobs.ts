@@ -36,6 +36,7 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
   const jobsSeqRef = useRef(0);
   const consecutiveListErrorsRef = useRef(0);
   const detailErrorsByJobRef = useRef<Map<string, number>>(new Map());
+  const exhaustedDetailJobIdsRef = useRef<Set<string>>(new Set());
 
   const clearPollTimer = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -90,6 +91,7 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
       const returnedIds = new Set(data.jobs.map((job) => job.id));
       for (const id of returnedIds) {
         detailErrorsByJobRef.current.delete(id);
+        exhaustedDetailJobIdsRef.current.delete(id);
       }
 
       const missingTrackedIds = Array.from(trackedActiveJobIdsRef.current).filter(
@@ -122,6 +124,7 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
               if (failures >= MAX_CONSECUTIVE_POLL_ERRORS) {
                 trackedActiveJobIdsRef.current.delete(entry.jobId);
                 detailErrorsByJobRef.current.delete(entry.jobId);
+                exhaustedDetailJobIdsRef.current.add(entry.jobId);
                 detailExhaustedError =
                   "Could not check import progress. Check your connection and retry.";
               } else {
@@ -153,6 +156,7 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
           if (failures >= MAX_CONSECUTIVE_POLL_ERRORS) {
             trackedActiveJobIdsRef.current.delete(entry.jobId);
             detailErrorsByJobRef.current.delete(entry.jobId);
+            exhaustedDetailJobIdsRef.current.add(entry.jobId);
             detailExhaustedError = extractApiErrorMessage(
               jobApiError,
               "Could not check import progress right now.",
@@ -311,6 +315,10 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
   }, []);
 
   const retryPoll = useCallback(() => {
+    for (const jobId of exhaustedDetailJobIdsRef.current) {
+      trackedActiveJobIdsRef.current.add(jobId);
+    }
+    exhaustedDetailJobIdsRef.current.clear();
     consecutiveListErrorsRef.current = 0;
     detailErrorsByJobRef.current.clear();
     setPollError(null);

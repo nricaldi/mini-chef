@@ -328,9 +328,12 @@ describe("Reel URL import and live progress polling", () => {
     expect(detailAttempts).toBe(5);
     expect(screen.getByText("Building recipe...")).toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
+      await Promise.resolve();
+      await Promise.resolve();
     });
+    expect(detailAttempts).toBe(6);
     expect(screen.getByText("Healthy Job Recipe")).toBeInTheDocument();
   });
 
