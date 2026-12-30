@@ -15,7 +15,8 @@ class _UnconfiguredRecipeExtractor:
 
     async def extract(self, evidence: EvidenceRecord) -> RecipePayload:
         raise RuntimeError(
-            "Real RecipeExtractor is not installed. Set MOCK_EXTRACTION=1 or install engine.extractors.recipe."
+            "Real RecipeExtractor is not installed. "
+            "Set MOCK_EXTRACTOR=1 (or MOCK_EXTRACTION=1) or install engine.extractors.recipe."
         )
 
 
@@ -35,7 +36,7 @@ class ExtractorRegistry:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "ExtractorRegistry":
-        if settings.mock_extraction:
+        if settings.use_mock_extractor:
             return cls([MockRecipeExtractor()])
         try:
             from engine.extractors.recipe import RecipeExtractor  # type: ignore[import-not-found]
