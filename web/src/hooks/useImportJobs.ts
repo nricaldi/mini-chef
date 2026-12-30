@@ -89,10 +89,6 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
 
       const mergedJobs = [...data.jobs];
       const returnedIds = new Set(data.jobs.map((job) => job.id));
-      for (const id of returnedIds) {
-        detailErrorsByJobRef.current.delete(id);
-        exhaustedDetailJobIdsRef.current.delete(id);
-      }
 
       const missingTrackedIds = Array.from(trackedActiveJobIdsRef.current).filter(
         (id) => !returnedIds.has(id),
@@ -172,16 +168,24 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
       let hasActive = false;
 
       for (const job of mergedJobs) {
+        detailErrorsByJobRef.current.delete(job.id);
+        const wasTracked =
+          trackedActiveJobIdsRef.current.has(job.id) ||
+          exhaustedDetailJobIdsRef.current.has(job.id);
+
         if (job.status === "queued" || job.status === "running") {
           hasActive = true;
           trackedActiveJobIdsRef.current.add(job.id);
+          exhaustedDetailJobIdsRef.current.delete(job.id);
         } else if (job.status === "succeeded") {
-          if (trackedActiveJobIdsRef.current.has(job.id)) {
+          if (wasTracked) {
             shouldRefreshCookbook = true;
-            trackedActiveJobIdsRef.current.delete(job.id);
           }
+          trackedActiveJobIdsRef.current.delete(job.id);
+          exhaustedDetailJobIdsRef.current.delete(job.id);
         } else if (job.status === "failed") {
           trackedActiveJobIdsRef.current.delete(job.id);
+          exhaustedDetailJobIdsRef.current.delete(job.id);
         }
       }
 
@@ -202,7 +206,7 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
 
       if (detailExhaustedError !== null) {
         setPollError(detailExhaustedError);
-      } else if (hadListError) {
+      } else if (hadListError || exhaustedDetailJobIdsRef.current.size === 0) {
         setPollError(null);
       }
 

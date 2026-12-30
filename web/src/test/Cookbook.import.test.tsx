@@ -391,4 +391,67 @@ describe("Reel URL import and live progress polling", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dismiss failed import" }));
     expect(screen.queryByText("Recovered failure alert")).not.toBeInTheDocument();
   });
+
+  it("refreshes the cookbook when an exhausted missing job reappears as succeeded", async () => {
+    vi.useFakeTimers();
+    let listPollCount = 0;
+    let itemsFetchCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/items") {
+        itemsFetchCount += 1;
+        return jsonResponse({
+          items:
+            itemsFetchCount >= 2
+              ? [makeItemSummary({ id: "item-late", title: "Late Recovered Recipe" })]
+              : [],
+        });
+      }
+      if (req.url.pathname === "/v1/jobs") {
+        listPollCount += 1;
+        if (listPollCount === 1) {
+          return jsonResponse({
+            jobs: [
+              makeJobResponse({ id: "job-exhausted", status: "running", stage: "fetching_media" }),
+              makeJobResponse({ id: "job-active", status: "running", stage: "transcribing" }),
+            ],
+          });
+        }
+        if (listPollCount <= 6) {
+          return jsonResponse({
+            jobs: [makeJobResponse({ id: "job-active", status: "running", stage: "extracting" })],
+          });
+        }
+        return jsonResponse({
+          jobs: [
+            makeJobResponse({
+              id: "job-exhausted",
+              status: "succeeded",
+              stage: "done",
+              item_id: "item-late",
+            }),
+            makeJobResponse({ id: "job-active", status: "running", stage: "extracting" }),
+          ],
+        });
+      }
+      if (req.url.pathname === "/v1/jobs/job-exhausted") {
+        return jsonResponse({ detail: "Temporary failure" }, 500);
+      }
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<CookbookShell user="nico" onSignOut={() => {}} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+    }
+    expect(screen.getByText("Late Recovered Recipe")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  });
 });
