@@ -1,0 +1,153 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import App from "../App";
+import { API_KEY_STORAGE_KEY } from "../api/client";
+import { extractRequestInfo, jsonResponse, makeItemSummary } from "./fixtures";
+
+describe("Household key sign-in and session validation", () => {
+  it("shows an invalid key error on 401 and does not save the key", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      expect(req.url.pathname).toBe("/v1/me");
+      expect(req.headers.get("X-API-Key")).toBe("bad-key");
+      return jsonResponse({ detail: "Invalid or missing API key" }, 401);
+    });
+
+    render(<App />);
+
+    await user.type(screen.getByLabelText("Household key"), "bad-key");
+    await user.click(screen.getByRole("button", { name: "Unlock Cookbook" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Invalid household key. Double-check the key and try again.",
+    );
+    expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBeNull();
+  });
+
+  it("shows a distinct connection error on network failure without saving the key", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Failed to fetch"));
+
+    render(<App />);
+
+    await user.type(screen.getByLabelText("Household key"), "nico-key");
+    await user.click(screen.getByRole("button", { name: "Unlock Cookbook" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not reach Mini Chef. Check your connection and try again.",
+    );
+    expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBeNull();
+  });
+
+  it("validates a key, saves it to localStorage, and enters the cookbook", async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/me") {
+        expect(req.headers.get("X-API-Key")).toBe("valid-nico-key");
+        return jsonResponse({ user: "nico" });
+      }
+      if (req.url.pathname === "/v1/items") {
+        expect(req.headers.get("X-API-Key")).toBe("valid-nico-key");
+        return jsonResponse({ items: [makeItemSummary()] });
+      }
+      if (req.url.pathname === "/v1/jobs") {
+        expect(req.headers.get("X-API-Key")).toBe("valid-nico-key");
+        return jsonResponse({ jobs: [] });
+      }
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<App />);
+
+    await user.type(screen.getByLabelText("Household key"), "valid-nico-key");
+    await user.click(screen.getByRole("button", { name: "Unlock Cookbook" }));
+
+    expect(await screen.findByText("nico")).toBeInTheDocument();
+    expect(await screen.findByText("Crispy Garlic Butter Pasta")).toBeInTheDocument();
+    expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBe("valid-nico-key");
+    expect(fetchSpy).toHaveBeenCalled();
+  });
+
+  it("verifies a stored key on reload and enters the cookbook directly", async () => {
+    window.localStorage.setItem(API_KEY_STORAGE_KEY, "stored-gf-key");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/me") {
+        expect(req.headers.get("X-API-Key")).toBe("stored-gf-key");
+        return jsonResponse({ user: "gf" });
+      }
+      if (req.url.pathname === "/v1/items") {
+        return jsonResponse({ items: [] });
+      }
+      if (req.url.pathname === "/v1/jobs") {
+        return jsonResponse({ jobs: [] });
+      }
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText("gf")).toBeInTheDocument();
+    expect(await screen.findByText("Your cookbook is empty")).toBeInTheDocument();
+  });
+
+  it("clears a rejected stored key on reload and returns to sign-in", async () => {
+    window.localStorage.setItem(API_KEY_STORAGE_KEY, "revoked-key");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      expect(req.url.pathname).toBe("/v1/me");
+      return jsonResponse({ detail: "Invalid or missing API key" }, 401);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByLabelText("Household key")).toBeInTheDocument();
+    expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBeNull();
+  });
+
+  it("clears the stored key and returns to sign-in when Sign out is clicked", async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem(API_KEY_STORAGE_KEY, "stored-nico-key");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/me") return jsonResponse({ user: "nico" });
+      if (req.url.pathname === "/v1/items") return jsonResponse({ items: [] });
+      if (req.url.pathname === "/v1/jobs") return jsonResponse({ jobs: [] });
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<App />);
+
+    await screen.findByText("nico");
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+    expect(await screen.findByLabelText("Household key")).toBeInTheDocument();
+    expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBeNull();
+  });
+
+  it("returns to sign-in and clears storage if a 401 occurs mid-session", async () => {
+    window.localStorage.setItem(API_KEY_STORAGE_KEY, "expiring-key");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/me") return jsonResponse({ user: "nico" });
+      if (req.url.pathname === "/v1/items") {
+        return jsonResponse({ detail: "Invalid or missing API key" }, 401);
+      }
+      if (req.url.pathname === "/v1/jobs") return jsonResponse({ jobs: [] });
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Household key")).toBeInTheDocument();
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Your household key is no longer valid. Please sign in again.",
+    );
+    expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBeNull();
+  });
+});
