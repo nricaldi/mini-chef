@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   extractApiErrorMessage,
+  fetchJob,
   fetchRecentJobs,
   isAbortError,
   submitReelIngest,
   type JobResponse,
 } from "../api/client";
+import { createIdempotencyKey } from "../utils/format";
 
 const POLL_INTERVAL_MS = 1500;
 const MAX_CONSECUTIVE_POLL_ERRORS = 5;
@@ -27,6 +29,7 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
 
   const isMountedRef = useRef(true);
   const trackedActiveJobIdsRef = useRef<Set<string>>(new Set());
+  const pendingSubmissionRef = useRef<{ url: string; idempotencyKey: string } | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollControllerRef = useRef<AbortController | null>(null);
   const jobsSeqRef = useRef(0);
@@ -78,13 +81,64 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
         return;
       }
 
-      consecutivePollErrorsRef.current = 0;
-      setPollError(null);
+      const mergedJobs = [...data.jobs];
+      const returnedIds = new Set(data.jobs.map((job) => job.id));
+      const missingTrackedIds = Array.from(trackedActiveJobIdsRef.current).filter(
+        (id) => !returnedIds.has(id),
+      );
+      let missingPollError: string | null = null;
+      let missingHasTransientFailure = false;
+
+      if (missingTrackedIds.length > 0) {
+        const missingResults = await Promise.all(
+          missingTrackedIds.map(async (jobId) => {
+            try {
+              const result = await fetchJob(jobId, controller.signal);
+              return { jobId, result, threw: false as const };
+            } catch (err) {
+              return { jobId, err, threw: true as const };
+            }
+          }),
+        );
+
+        if (!isMountedRef.current || controller.signal.aborted || seq !== jobsSeqRef.current) {
+          return;
+        }
+
+        for (const entry of missingResults) {
+          if (entry.threw) {
+            if (!isAbortError(entry.err)) {
+              missingHasTransientFailure = true;
+              missingPollError =
+                "Could not check import progress. Check your connection and retry.";
+            }
+            continue;
+          }
+
+          const { data: jobData, error: jobApiError, response: jobResponse } = entry.result;
+          if (jobResponse.status === 401) {
+            return;
+          }
+          if (jobResponse.ok && jobData) {
+            mergedJobs.push(jobData);
+            continue;
+          }
+          if (jobResponse.status === 404) {
+            trackedActiveJobIdsRef.current.delete(entry.jobId);
+            continue;
+          }
+          missingHasTransientFailure = true;
+          missingPollError = extractApiErrorMessage(
+            jobApiError,
+            "Could not check import progress right now.",
+          );
+        }
+      }
 
       let shouldRefreshCookbook = false;
       let hasActive = false;
 
-      for (const job of data.jobs) {
+      for (const job of mergedJobs) {
         if (job.status === "queued" || job.status === "running") {
           hasActive = true;
           trackedActiveJobIdsRef.current.add(job.id);
@@ -98,11 +152,30 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
         }
       }
 
-      setJobs(data.jobs);
+      setJobs(mergedJobs);
 
       if (shouldRefreshCookbook) {
         onJobSucceededRef.current();
       }
+
+      if (missingHasTransientFailure) {
+        consecutivePollErrorsRef.current += 1;
+        if (
+          trackedActiveJobIdsRef.current.size > 0 &&
+          consecutivePollErrorsRef.current < MAX_CONSECUTIVE_POLL_ERRORS
+        ) {
+          setPollError(null);
+          pollTimerRef.current = setTimeout(() => {
+            void pollJobsNow();
+          }, POLL_INTERVAL_MS);
+          return;
+        }
+        setPollError(missingPollError);
+        return;
+      }
+
+      consecutivePollErrorsRef.current = 0;
+      setPollError(null);
 
       if (hasActive) {
         pollTimerRef.current = setTimeout(() => {
@@ -145,13 +218,23 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
         return false;
       }
 
+      const idempotencyKey =
+        pendingSubmissionRef.current?.url === trimmed
+          ? pendingSubmissionRef.current.idempotencyKey
+          : createIdempotencyKey();
+      pendingSubmissionRef.current = { url: trimmed, idempotencyKey };
+
       setIsSubmitting(true);
       setSubmitError(null);
 
       try {
-        const { data, error: apiError, response } = await submitReelIngest(trimmed);
+        const { data, error: apiError, response } = await submitReelIngest(trimmed, idempotencyKey);
         if (!isMountedRef.current) {
           return false;
+        }
+
+        if (response.status < 500) {
+          pendingSubmissionRef.current = null;
         }
 
         if (response.status === 401) {

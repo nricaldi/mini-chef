@@ -144,4 +144,121 @@ describe("Reel URL import and live progress polling", () => {
     await user.click(screen.getByRole("button", { name: "Dismiss failed import" }));
     expect(screen.queryByText("Media is unavailable or private.")).not.toBeInTheDocument();
   });
+
+  it("reuses the idempotency key when retrying the same URL after a network error", async () => {
+    const user = userEvent.setup();
+    const seenKeys: Array<{ url: string; key: string }> = [];
+    let failFirst = true;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/items") return jsonResponse({ items: [] });
+      if (req.url.pathname === "/v1/jobs") return jsonResponse({ jobs: [] });
+      if (req.url.pathname === "/v1/ingest") {
+        const body = (await req.readJson()) as { url: string; idempotency_key: string };
+        seenKeys.push({ url: body.url, key: body.idempotency_key });
+        if (failFirst) {
+          failFirst = false;
+          throw new TypeError("Failed to fetch");
+        }
+        return jsonResponse({ job_id: "job-retry", status: "queued", stage: "queued" }, 202);
+      }
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<CookbookShell user="nico" onSignOut={() => {}} />);
+
+    const urlInput = await screen.findByLabelText("Paste an Instagram Reel URL");
+    await user.type(urlInput, "https://www.instagram.com/reel/RETRY1/");
+    await user.click(screen.getByRole("button", { name: "Import Reel" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not reach Mini Chef. Check your connection and try again.",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Import Reel" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await user.type(urlInput, "https://www.instagram.com/reel/OTHER2/");
+    await user.click(screen.getByRole("button", { name: "Import Reel" }));
+
+    expect(seenKeys).toHaveLength(3);
+    expect(seenKeys[0].url).toBe("https://www.instagram.com/reel/RETRY1/");
+    expect(seenKeys[1].url).toBe("https://www.instagram.com/reel/RETRY1/");
+    expect(seenKeys[1].key).toBe(seenKeys[0].key);
+    expect(seenKeys[2].url).toBe("https://www.instagram.com/reel/OTHER2/");
+    expect(seenKeys[2].key).not.toBe(seenKeys[0].key);
+  });
+
+  it("polls /v1/jobs/{job_id} when a tracked job drops out of the recent jobs list", async () => {
+    vi.useFakeTimers();
+    let listPollCount = 0;
+    let detailPollCount = 0;
+    let itemsFetchCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/items") {
+        itemsFetchCount += 1;
+        return jsonResponse({
+          items:
+            itemsFetchCount >= 2
+              ? [makeItemSummary({ id: "item-dropped", title: "Recovered Recipe" })]
+              : [],
+        });
+      }
+      if (req.url.pathname === "/v1/ingest") {
+        return jsonResponse({ job_id: "job-dropped", status: "queued", stage: "queued" }, 202);
+      }
+      if (req.url.pathname === "/v1/jobs") {
+        listPollCount += 1;
+        if (listPollCount === 2) {
+          return jsonResponse({
+            jobs: [makeJobResponse({ id: "job-dropped", status: "running", stage: "fetching_media" })],
+          });
+        }
+        return jsonResponse({ jobs: [] });
+      }
+      if (req.url.pathname === "/v1/jobs/job-dropped") {
+        detailPollCount += 1;
+        return jsonResponse(
+          makeJobResponse({
+            id: "job-dropped",
+            status: "succeeded",
+            stage: "done",
+            item_id: "item-dropped",
+          }),
+        );
+      }
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<CookbookShell user="nico" onSignOut={() => {}} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const urlInput = screen.getByLabelText("Paste an Instagram Reel URL");
+    fireEvent.change(urlInput, { target: { value: "https://www.instagram.com/reel/DROPPED/" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Import Reel" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Fetching Reel...")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(detailPollCount).toBe(1);
+    expect(screen.getByText("Recovered Recipe")).toBeInTheDocument();
+
+    const settledListPolls = listPollCount;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4500);
+    });
+    expect(listPollCount).toBe(settledListPolls);
+  });
 });

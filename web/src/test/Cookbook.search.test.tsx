@@ -119,4 +119,74 @@ describe("Cookbook debounced search and stale-response protection", () => {
     expect(screen.getByText("Garlic Soup")).toBeInTheDocument();
     expect(screen.queryByText("Stale Pasta")).not.toBeInTheDocument();
   });
+
+  it("does not show stale empty states for a new or cleared query while pending", async () => {
+    vi.useFakeTimers();
+    const secondDeferred = makeDeferred<Response>();
+    const clearDeferred = makeDeferred<Response>();
+    let emptyQueryCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/items") {
+        const q = req.url.searchParams.get("q");
+        if (q === "truffle") {
+          return jsonResponse({ items: [] });
+        }
+        if (q === "garlic") {
+          return secondDeferred.promise;
+        }
+        if (!q) {
+          emptyQueryCalls += 1;
+          if (emptyQueryCalls === 1) {
+            return jsonResponse({ items: [makeItemSummary({ id: "init", title: "Initial Dish" })] });
+          }
+          return clearDeferred.promise;
+        }
+      }
+      if (req.url.pathname === "/v1/jobs") {
+        return jsonResponse({ jobs: [] });
+      }
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<CookbookShell user="nico" onSignOut={() => {}} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const searchInput = screen.getByRole("searchbox", { name: "Search recipes" });
+    fireEvent.change(searchInput, { target: { value: "truffle" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(screen.getByText("No matching recipes")).toBeInTheDocument();
+
+    fireEvent.change(searchInput, { target: { value: "garlic" } });
+    expect(screen.queryByText("No matching recipes")).not.toBeInTheDocument();
+    expect(screen.getByText("Searching recipes...")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(screen.queryByText("No matching recipes")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(screen.queryByText("Your cookbook is empty")).not.toBeInTheDocument();
+    expect(screen.getByText("Searching recipes...")).toBeInTheDocument();
+
+    await act(async () => {
+      secondDeferred.resolve(jsonResponse({ items: [] }));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Your cookbook is empty")).not.toBeInTheDocument();
+
+    await act(async () => {
+      clearDeferred.resolve(
+        jsonResponse({ items: [makeItemSummary({ id: "init", title: "Initial Dish" })] }),
+      );
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Initial Dish")).toBeInTheDocument();
+  });
 });

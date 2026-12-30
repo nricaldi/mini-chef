@@ -11,6 +11,7 @@ const SEARCH_DEBOUNCE_MS = 220;
 export function useCookbookItems() {
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [loadedQuery, setLoadedQuery] = useState<string | null>(null);
   const [items, setItems] = useState<ItemSummary[] | null>(null);
   const [isFetching, setIsFetching] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -66,6 +67,7 @@ export function useCookbookItems() {
 
         if (response.ok && data) {
           setItems(data.items);
+          setLoadedQuery(debouncedQuery.trim());
           setError(null);
           return;
         }
@@ -106,7 +108,8 @@ export function useCookbookItems() {
   return {
     query,
     setQuery,
-    debouncedQuery: debouncedQuery.trim(),
+    loadedQuery: loadedQuery ?? "",
+    isResultsCurrent: loadedQuery === query.trim() && !isFetching,
     clearQuery,
     items,
     isInitialLoading: items === null && isFetching && !error,

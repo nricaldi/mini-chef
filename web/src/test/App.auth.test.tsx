@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import App from "../App";
@@ -149,5 +149,44 @@ describe("Household key sign-in and session validation", () => {
       "Your household key is no longer valid. Please sign in again.",
     );
     expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBeNull();
+  });
+
+  it("revalidates and switches users when another tab replaces or clears the key", async () => {
+    window.localStorage.setItem(API_KEY_STORAGE_KEY, "nico-key");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/me") {
+        const key = req.headers.get("X-API-Key");
+        return jsonResponse({ user: key === "gf-key" ? "gf" : "nico" });
+      }
+      if (req.url.pathname === "/v1/items") return jsonResponse({ items: [] });
+      if (req.url.pathname === "/v1/jobs") return jsonResponse({ jobs: [] });
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<App />);
+    expect(await screen.findByText("nico")).toBeInTheDocument();
+
+    act(() => {
+      window.localStorage.setItem(API_KEY_STORAGE_KEY, "gf-key");
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: API_KEY_STORAGE_KEY,
+          newValue: "gf-key",
+        }),
+      );
+    });
+    expect(await screen.findByText("gf")).toBeInTheDocument();
+
+    act(() => {
+      window.localStorage.removeItem(API_KEY_STORAGE_KEY);
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: API_KEY_STORAGE_KEY,
+          newValue: null,
+        }),
+      );
+    });
+    expect(await screen.findByLabelText("Household key")).toBeInTheDocument();
   });
 });

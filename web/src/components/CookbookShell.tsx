@@ -1,4 +1,4 @@
-import { BookOpen, ChefHat, LogOut, RefreshCw, SearchX } from "lucide-react";
+import { BookOpen, ChefHat, Loader2, LogOut, RefreshCw, SearchX } from "lucide-react";
 import { useCookbookItems } from "../hooks/useCookbookItems";
 import { useImportJobs } from "../hooks/useImportJobs";
 import { ImportJobsBanner } from "./ImportJobsBanner";
@@ -15,7 +15,8 @@ export function CookbookShell({ user, onSignOut }: CookbookShellProps) {
   const {
     query,
     setQuery,
-    debouncedQuery,
+    loadedQuery,
+    isResultsCurrent,
     clearQuery,
     items,
     isInitialLoading,
@@ -141,14 +142,22 @@ export function CookbookShell({ user, onSignOut }: CookbookShellProps) {
           ) : null}
 
           {!isInitialLoading && !itemsError && items?.length === 0 ? (
-            debouncedQuery ? (
+            !isResultsCurrent ? (
+              <div
+                aria-live="polite"
+                className="flex flex-col items-center rounded-3xl border border-dashed border-stone-200 bg-white/60 px-6 py-12 text-center text-stone-500"
+              >
+                <Loader2 className="h-6 w-6 animate-spin text-orange-500" aria-hidden="true" />
+                <p className="mt-3 text-sm font-medium">Searching recipes...</p>
+              </div>
+            ) : loadedQuery ? (
               <div className="flex flex-col items-center rounded-3xl border border-dashed border-stone-300 bg-white/75 px-6 py-12 text-center">
                 <SearchX className="h-8 w-8 text-stone-400" aria-hidden="true" />
                 <h3 className="mt-3 text-base font-semibold text-stone-900">
                   No matching recipes
                 </h3>
                 <p className="mt-1 text-sm text-stone-600">
-                  Nothing matched &ldquo;{debouncedQuery}&rdquo;. Try another title or ingredient.
+                  Nothing matched &ldquo;{loadedQuery}&rdquo;. Try another title or ingredient.
                 </p>
                 <button
                   type="button"

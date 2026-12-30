@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 import { ChefHat, Loader2, RefreshCw } from "lucide-react";
 import {
+  API_KEY_STORAGE_KEY,
   clearStoredApiKey,
   extractApiErrorMessage,
   fetchMe,
+  getActiveSessionKey,
   getStoredApiKey,
   isAbortError,
   isValidAsciiHeaderValue,
+  setActiveSessionKey,
+  setStoredApiKey,
   setUnauthorizedHandler,
 } from "./api/client";
 import { CookbookShell } from "./components/CookbookShell";
@@ -27,22 +31,51 @@ export default function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      setActiveSessionKey(null);
       setSessionNotice("Your household key is no longer valid. Please sign in again.");
       setSession({ status: "signed_out" });
     });
     return () => {
       setUnauthorizedHandler(null);
+      setActiveSessionKey(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    function handleStorageChange(event: StorageEvent) {
+      if (event.key !== null && event.key !== API_KEY_STORAGE_KEY) {
+        return;
+      }
+      const nextKey = getStoredApiKey();
+      if (!nextKey) {
+        setActiveSessionKey(null);
+        setSessionNotice(null);
+        setSession({ status: "signed_out" });
+        return;
+      }
+      if (nextKey !== getActiveSessionKey()) {
+        setActiveSessionKey(null);
+        setSessionNotice(null);
+        setBootstrapAttempt((prev) => prev + 1);
+      }
+    }
+
+    window.addEventListener("storage", handleStorageChange);
+    return () => {
+      window.removeEventListener("storage", handleStorageChange);
     };
   }, []);
 
   useEffect(() => {
     const storedKey = getStoredApiKey();
     if (!storedKey) {
+      setActiveSessionKey(null);
       setSession({ status: "signed_out" });
       return;
     }
 
     if (!isValidAsciiHeaderValue(storedKey)) {
+      setActiveSessionKey(null);
       clearStoredApiKey();
       setSessionNotice("Saved household key was rejected. Please sign in again.");
       setSession({ status: "signed_out" });
@@ -50,23 +83,31 @@ export default function App() {
     }
 
     const controller = new AbortController();
+    setActiveSessionKey(null);
     setSession({ status: "checking" });
 
     (async () => {
       try {
-        const { data, error, response } = await fetchMe({ signal: controller.signal });
+        const { data, error, response } = await fetchMe({
+          apiKey: storedKey,
+          signal: controller.signal,
+        });
         if (controller.signal.aborted) {
           return;
         }
 
         if (response.ok && data?.user) {
+          setActiveSessionKey(storedKey);
           setSessionNotice(null);
           setSession({ status: "signed_in", user: data.user });
           return;
         }
 
         if (response.status === 401) {
-          clearStoredApiKey();
+          if (getStoredApiKey() === storedKey) {
+            clearStoredApiKey();
+          }
+          setActiveSessionKey(null);
           setSessionNotice("Your household key is no longer valid. Please sign in again.");
           setSession({ status: "signed_out" });
           return;
@@ -95,12 +136,15 @@ export default function App() {
     };
   }, [bootstrapAttempt]);
 
-  const handleSignedIn = useCallback((user: string) => {
+  const handleSignedIn = useCallback((user: string, apiKey: string) => {
+    setStoredApiKey(apiKey);
+    setActiveSessionKey(apiKey);
     setSessionNotice(null);
     setSession({ status: "signed_in", user });
   }, []);
 
   const handleSignOut = useCallback(() => {
+    setActiveSessionKey(null);
     clearStoredApiKey();
     setSessionNotice(null);
     setSession({ status: "signed_out" });

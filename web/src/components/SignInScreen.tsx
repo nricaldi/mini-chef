@@ -4,12 +4,11 @@ import {
   extractApiErrorMessage,
   fetchMe,
   isValidAsciiHeaderValue,
-  setStoredApiKey,
 } from "../api/client";
 
 interface SignInScreenProps {
   sessionNotice?: string | null;
-  onSignedIn: (user: string) => void;
+  onSignedIn: (user: string, apiKey: string) => void;
 }
 
 export function SignInScreen({ sessionNotice, onSignedIn }: SignInScreenProps) {
@@ -37,8 +36,7 @@ export function SignInScreen({ sessionNotice, onSignedIn }: SignInScreenProps) {
     try {
       const { data, error: apiError, response } = await fetchMe({ apiKey: trimmedInput });
       if (response.ok && data?.user) {
-        setStoredApiKey(trimmedInput);
-        onSignedIn(data.user);
+        onSignedIn(data.user, trimmedInput);
         return;
       }
 
