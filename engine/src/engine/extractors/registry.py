@@ -5,19 +5,8 @@ from collections.abc import Sequence
 from engine.config import Settings
 from engine.extractors.base import Extractor
 from engine.extractors.mock_recipe import MockRecipeExtractor
-from engine.models import EvidenceRecord, RecipePayload, TargetType
-
-
-class _UnconfiguredRecipeExtractor:
-    """Placeholder extractor used when MOCK_EXTRACTION=0 and no real extractor is installed."""
-
-    target_type: TargetType = "recipe"
-
-    async def extract(self, evidence: EvidenceRecord) -> RecipePayload:
-        raise RuntimeError(
-            "Real RecipeExtractor is not installed. "
-            "Set MOCK_EXTRACTOR=1 (or MOCK_EXTRACTION=1) or install engine.extractors.recipe."
-        )
+from engine.extractors.recipe import RecipeExtractor
+from engine.models import TargetType
 
 
 class ExtractorRegistry:
@@ -38,8 +27,4 @@ class ExtractorRegistry:
     def from_settings(cls, settings: Settings) -> "ExtractorRegistry":
         if settings.use_mock_extractor:
             return cls([MockRecipeExtractor()])
-        try:
-            from engine.extractors.recipe import RecipeExtractor  # type: ignore[import-not-found]
-        except ImportError:
-            return cls([_UnconfiguredRecipeExtractor()])
         return cls([RecipeExtractor(settings)])
