@@ -1,0 +1,274 @@
+"""Provider-agnostic async client for structured JSON LLM completions."""
+
+from collections.abc import Sequence
+from copy import deepcopy
+import math
+import re
+from typing import Any
+
+import httpx
+
+from engine.config import Settings
+
+_FENCE_RE = re.compile(
+    r"^```\s*(?:[a-zA-Z0-9_-]+\s+)?(.*?)\s*```$",
+    flags=re.DOTALL,
+)
+_MAX_ERROR_SNIPPET_CHARS = 300
+
+
+class LLMError(RuntimeError):
+    """Base error raised by the structured LLM client."""
+
+
+class LLMConnectionError(LLMError):
+    """Raised when the LLM endpoint cannot be reached or times out."""
+
+
+class LLMResponseError(LLMError):
+    """Raised when the LLM endpoint returns an HTTP or envelope error."""
+
+
+def strip_markdown_fences(text: str) -> str:
+    """Strip an optional outer markdown code fence (e.g. ```json ... ```)."""
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    match = _FENCE_RE.match(stripped)
+    if match:
+        return match.group(1).strip()
+    return stripped
+
+
+def _to_strict_openai_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a JSON schema compatible with OpenAI strict json_schema mode."""
+    result = deepcopy(schema)
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "object" and isinstance(node.get("properties"), dict):
+                node["additionalProperties"] = False
+                node["required"] = list(node["properties"].keys())
+            for value in node.values():
+                _walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(result)
+    return result
+
+
+def _extract_text_content(content: Any) -> str | None:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "text"
+                and isinstance(item.get("text"), str)
+            ):
+                parts.append(item["text"])
+        if parts:
+            return "".join(parts)
+    return None
+
+
+class StructuredLLMClient:
+    """Async structured JSON client supporting native Ollama and OpenAI-compatible APIs."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key: str = "",
+        timeout_seconds: float = 120.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._base_url = base_url.strip().rstrip("/")
+        self._model = model.strip()
+        self._api_key = api_key.strip()
+        timeout = float(timeout_seconds)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout_seconds must be a positive finite number.")
+        self._timeout_seconds = timeout
+        self._transport = transport
+        self._http_client = http_client
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Settings,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> "StructuredLLMClient":
+        return cls(
+            base_url=settings.llm_base_url,
+            model=settings.llm_model,
+            api_key=settings.llm_api_key,
+            timeout_seconds=settings.llm_timeout_seconds,
+            transport=transport,
+            http_client=http_client,
+        )
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    @property
+    def is_openai_compatible(self) -> bool:
+        return bool(self._api_key) or self._base_url.endswith("/v1")
+
+    @property
+    def endpoint_url(self) -> str:
+        if self.is_openai_compatible:
+            if self._base_url.endswith("/v1"):
+                return f"{self._base_url}/chat/completions"
+            return f"{self._base_url}/v1/chat/completions"
+        return f"{self._base_url}/api/chat"
+
+    def __repr__(self) -> str:
+        return (
+            f"StructuredLLMClient(base_url={self._base_url!r}, model={self._model!r}, "
+            f"openai_compatible={self.is_openai_compatible}, api_key_set={bool(self._api_key)})"
+        )
+
+    def _redact_secret(self, text: str) -> str:
+        if not self._api_key:
+            return text
+        return text.replace(self._api_key, "[REDACTED]")
+
+    def _build_request(
+        self,
+        messages: Sequence[dict[str, str]],
+        *,
+        json_schema: dict[str, Any],
+        schema_name: str,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        headers = {"Content-Type": "application/json"}
+        msg_list = [dict(message) for message in messages]
+
+        if self.is_openai_compatible:
+            if self._api_key:
+                headers["Authorization"] = f"Bearer {self._api_key}"
+            payload: dict[str, Any] = {
+                "model": self._model,
+                "messages": msg_list,
+                "temperature": 0,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema_name,
+                        "strict": True,
+                        "schema": _to_strict_openai_schema(json_schema),
+                    },
+                },
+            }
+            return self.endpoint_url, headers, payload
+
+        payload = {
+            "model": self._model,
+            "messages": msg_list,
+            "format": json_schema,
+            "stream": False,
+            "options": {"temperature": 0},
+        }
+        return self.endpoint_url, headers, payload
+
+    def _parse_response_content(self, data: Any) -> str:
+        if not isinstance(data, dict):
+            raise LLMResponseError("LLM response envelope must be a JSON object.")
+
+        raw_content: Any = None
+        if self.is_openai_compatible:
+            choices = data.get("choices")
+            if isinstance(choices, list) and choices:
+                first = choices[0]
+                if isinstance(first, dict):
+                    message = first.get("message")
+                    if isinstance(message, dict):
+                        raw_content = message.get("content")
+        else:
+            message = data.get("message")
+            if isinstance(message, dict):
+                raw_content = message.get("content")
+
+        text = _extract_text_content(raw_content)
+        if text is None or not text.strip():
+            raise LLMResponseError("LLM response did not contain message content.")
+
+        cleaned = strip_markdown_fences(text)
+        if not cleaned:
+            raise LLMResponseError("LLM response content was empty.")
+        return cleaned
+
+    async def complete_json(
+        self,
+        messages: Sequence[dict[str, str]],
+        *,
+        json_schema: dict[str, Any],
+        schema_name: str = "response",
+    ) -> str:
+        """Send chat messages requesting JSON matching json_schema and return cleaned content."""
+        if not self._base_url:
+            raise LLMError("LLM base URL must not be empty.")
+        if not self._model:
+            raise LLMError("LLM model must not be empty.")
+
+        endpoint, headers, payload = self._build_request(
+            messages,
+            json_schema=json_schema,
+            schema_name=schema_name,
+        )
+
+        try:
+            if self._http_client is not None:
+                response = await self._http_client.post(
+                    endpoint,
+                    headers=headers,
+                    json=payload,
+                    timeout=self._timeout_seconds,
+                )
+            else:
+                async with httpx.AsyncClient(
+                    timeout=self._timeout_seconds,
+                    transport=self._transport,
+                ) as client:
+                    response = await client.post(
+                        endpoint,
+                        headers=headers,
+                        json=payload,
+                    )
+        except httpx.TimeoutException as exc:
+            raise LLMConnectionError(
+                f"LLM request timed out after {self._timeout_seconds:g}s."
+            ) from exc
+        except httpx.HTTPError as exc:
+            detail = self._redact_secret(str(exc)).strip() or exc.__class__.__name__
+            raise LLMConnectionError(f"LLM request failed: {detail}") from exc
+
+        if response.status_code < 200 or response.status_code >= 300:
+            snippet = self._redact_secret(response.text.strip())
+            if len(snippet) > _MAX_ERROR_SNIPPET_CHARS:
+                snippet = snippet[:_MAX_ERROR_SNIPPET_CHARS] + "..."
+            if snippet:
+                raise LLMResponseError(
+                    f"LLM endpoint returned HTTP {response.status_code}: {snippet}"
+                )
+            raise LLMResponseError(f"LLM endpoint returned HTTP {response.status_code}.")
+
+        try:
+            envelope = response.json()
+        except ValueError as exc:
+            raise LLMResponseError("LLM endpoint returned invalid JSON.") from exc
+
+        return self._parse_response_content(envelope)
