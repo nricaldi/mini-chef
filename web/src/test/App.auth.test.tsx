@@ -338,4 +338,34 @@ describe("Household key sign-in and session validation", () => {
     expect(screen.getByRole("button", { name: "Unlock Cookbook" })).toBeEnabled();
     expect(window.localStorage.getItem(API_KEY_STORAGE_KEY)).toBeNull();
   });
+
+  it("signs in using the in-memory session key when localStorage writes throw", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Storage full", "QuotaExceededError");
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = extractRequestInfo(input, init);
+      if (req.url.pathname === "/v1/me") {
+        expect(req.headers.get("X-API-Key")).toBe("valid-nico-key");
+        return jsonResponse({ user: "nico" });
+      }
+      if (req.url.pathname === "/v1/items") {
+        expect(req.headers.get("X-API-Key")).toBe("valid-nico-key");
+        return jsonResponse({ items: [makeItemSummary({ title: "Memory Session Pasta" })] });
+      }
+      if (req.url.pathname === "/v1/jobs") {
+        expect(req.headers.get("X-API-Key")).toBe("valid-nico-key");
+        return jsonResponse({ jobs: [] });
+      }
+      throw new Error(`Unexpected request: ${req.url.pathname}`);
+    });
+
+    render(<App />);
+    await user.type(screen.getByLabelText("Household key"), "valid-nico-key");
+    await user.click(screen.getByRole("button", { name: "Unlock Cookbook" }));
+
+    expect(await screen.findByText("nico")).toBeInTheDocument();
+    expect(await screen.findByText("Memory Session Pasta")).toBeInTheDocument();
+  });
 });

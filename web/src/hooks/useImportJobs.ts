@@ -84,7 +84,6 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
         return;
       }
 
-      const hadListError = consecutiveListErrorsRef.current > 0;
       consecutiveListErrorsRef.current = 0;
 
       const mergedJobs = [...data.jobs];
@@ -206,7 +205,7 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
 
       if (detailExhaustedError !== null) {
         setPollError(detailExhaustedError);
-      } else if (hadListError || exhaustedDetailJobIdsRef.current.size === 0) {
+      } else if (exhaustedDetailJobIdsRef.current.size === 0) {
         setPollError(null);
       }
 
@@ -281,7 +280,9 @@ export function useImportJobs({ onJobSucceeded }: UseImportJobsOptions) {
             onJobSucceededRef.current();
           }
           consecutiveListErrorsRef.current = 0;
-          setPollError(null);
+          if (exhaustedDetailJobIdsRef.current.size === 0) {
+            setPollError(null);
+          }
           void pollJobsNow();
           return true;
         }

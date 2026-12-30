@@ -40,7 +40,11 @@ export function getStoredApiKey(): string | null {
 }
 
 export function setStoredApiKey(key: string): void {
-  window.localStorage.setItem(API_KEY_STORAGE_KEY, key.trim());
+  try {
+    window.localStorage.setItem(API_KEY_STORAGE_KEY, key.trim());
+  } catch {
+    // Continue with the in-memory session key when storage writes are blocked.
+  }
 }
 
 export function clearStoredApiKey(): void {
