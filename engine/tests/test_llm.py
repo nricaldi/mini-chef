@@ -87,9 +87,12 @@ async def test_ollama_api_chat_request_and_response() -> None:
     assert result == '{"title": "Soup"}'
     assert captured["url"] == "http://homelab.local:11434/api/chat"
     assert "authorization" not in {k.lower() for k in captured["headers"]}
+    system, user = captured["body"].pop("messages")
+    assert system["role"] == "system"
+    assert json.loads(system["content"].splitlines()[-1]) == schema
+    assert user == {"role": "user", "content": "Extract recipe"}
     assert captured["body"] == {
         "model": "gemma4:e4b",
-        "messages": [{"role": "user", "content": "Extract recipe"}],
         "format": schema,
         "stream": False,
         "options": {"temperature": 0},

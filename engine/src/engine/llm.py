@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from copy import deepcopy
+import json
 import math
 import re
 from typing import Any
@@ -171,7 +172,18 @@ class StructuredLLMClient:
         schema_name: str,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         headers = {"Content-Type": "application/json"}
+        schema = _to_strict_openai_schema(json_schema) if self.is_openai_compatible else json_schema
+        # Constrained decoding can enforce a grammar without showing it to the model.
+        # Keep the prompt in sync with the wire schema, including strict required fields.
+        instruction = (
+            "Return one compact JSON object matching this schema, without extra whitespace:\n"
+            + json.dumps(schema, separators=(",", ":"))
+        )
         msg_list = [dict(message) for message in messages]
+        if msg_list and msg_list[0]["role"] == "system":
+            msg_list[0]["content"] += "\n\n" + instruction
+        else:
+            msg_list.insert(0, {"role": "system", "content": instruction})
 
         if self.is_openai_compatible:
             if self._api_key:
@@ -185,7 +197,7 @@ class StructuredLLMClient:
                     "json_schema": {
                         "name": schema_name,
                         "strict": True,
-                        "schema": _to_strict_openai_schema(json_schema),
+                        "schema": schema,
                     },
                 },
             }
@@ -194,7 +206,7 @@ class StructuredLLMClient:
         payload = {
             "model": self._model,
             "messages": msg_list,
-            "format": json_schema,
+            "format": schema,
             "stream": False,
             "options": {"temperature": 0},
         }

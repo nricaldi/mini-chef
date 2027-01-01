@@ -55,8 +55,7 @@ Rules:
 - If the evidence is NOT a recipe, or lacks concrete ingredients and cooking steps, do NOT hallucinate a recipe: return ingredients: [], steps: [], confidence: "low", and explain why in missing_information.
 - Restrict every source_evidence entry to: "transcript", "onscreen_text", "description", "title".
 - Number steps sequentially starting at 1.
-- Set confidence to "high" only when ingredients, quantities, and steps are clear and complete; "medium" when usable with minor gaps; "low" when key details are missing, ambiguous, or the content is not a recipe.
-- Return ONLY valid JSON matching the requested schema."""
+- Set confidence to "high" only when ingredients, quantities, and steps are clear and complete; "medium" when usable with minor gaps; "low" when key details are missing, ambiguous, or the content is not a recipe."""
 
 
 def _has_usable_evidence(evidence: EvidenceRecord) -> bool:

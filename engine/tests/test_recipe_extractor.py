@@ -363,12 +363,24 @@ async def test_defensive_normalization_maps_aliases_trims_and_renumbers_steps(tm
     assert payload.missing_information == []
 
 
+@pytest.mark.parametrize("openai_compatible", [False, True])
 async def test_api_end_to_end_with_mock_adapter_and_real_extractor(
+    openai_compatible: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def llm_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
+        if openai_compatible:
+            assert request.url.path == "/v1/chat/completions"
+            assert request.headers["authorization"] == "Bearer test-key"
+            schema = body["response_format"]["json_schema"]["schema"]
+        else:
+            assert request.url.path == "/api/chat"
+            schema = body["format"]
+        system = body["messages"][0]
+        assert system["role"] == "system"
+        assert json.loads(system["content"].splitlines()[-1]) == schema
         user_prompt = body["messages"][1]["content"]
         if "Cat Zoomies" in user_prompt:
             payload = {
@@ -399,7 +411,8 @@ async def test_api_end_to_end_with_mock_adapter_and_real_extractor(
             }
         else:
             payload = _ready_recipe_dict()
-        return httpx.Response(200, json={"message": {"role": "assistant", "content": json.dumps(payload)}})
+        reply = {"message": {"role": "assistant", "content": json.dumps(payload)}}
+        return httpx.Response(200, json={"choices": [reply]} if openai_compatible else reply)
 
     mock_transport = httpx.MockTransport(llm_handler)
     original_from_settings = StructuredLLMClient.from_settings
@@ -413,6 +426,7 @@ async def test_api_end_to_end_with_mock_adapter_and_real_extractor(
     settings = make_settings(
         tmp_path,
         mock_extraction=False,
+        llm_api_key="test-key" if openai_compatible else "",
         mock_adapter=True,
         mock_extractor=False,
     )
