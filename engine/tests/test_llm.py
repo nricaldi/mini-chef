@@ -269,7 +269,7 @@ async def test_timeout_and_connection_errors_raise_llm_connection_error() -> Non
         timeout_seconds=12.5,
         transport=httpx.MockTransport(timeout_handler),
     )
-    with pytest.raises(LLMConnectionError, match="timed out after 12.5s"):
+    with pytest.raises(LLMConnectionError, match=r"timed out after 12.5s .*Ollama /api/chat, ReadTimeout"):
         await timeout_client.complete_json(
             [{"role": "user", "content": "hi"}],
             json_schema={"type": "object"},

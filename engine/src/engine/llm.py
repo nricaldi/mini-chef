@@ -269,8 +269,10 @@ class StructuredLLMClient:
                     json=payload,
                 )
         except httpx.TimeoutException as exc:
+            route = "OpenAI-compatible chat/completions" if self.is_openai_compatible else "Ollama /api/chat"
             raise LLMConnectionError(
-                f"LLM request timed out after {self._timeout_seconds:g}s."
+                f"LLM request timed out after {self._timeout_seconds:g}s "
+                f"({route}, {type(exc).__name__})."
             ) from exc
         except httpx.HTTPError as exc:
             detail = self._redact_secret(str(exc)).strip() or exc.__class__.__name__
