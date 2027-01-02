@@ -11,7 +11,7 @@ from conftest import NICO_HEADERS, make_settings, poll_job
 from engine.extractors.base import UnusableContentError
 from engine.extractors.recipe import RecipeExtractor
 from engine.extractors.validation import compute_recipe_status
-from engine.llm import LLMResponseError, StructuredLLMClient
+from engine.llm import LLMResponseError, OllamaProvider, build_llm_provider
 from engine.main import create_app
 from engine.models import EvidenceRecord
 
@@ -93,7 +93,7 @@ def _ollama_sequence_client(
     responses: list[str],
     *,
     recorded_bodies: list[dict[str, Any]] | None = None,
-) -> StructuredLLMClient:
+) -> OllamaProvider:
     iterator = iter(responses)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -103,17 +103,17 @@ def _ollama_sequence_client(
         content = next(iterator)
         return httpx.Response(200, json={"message": {"role": "assistant", "content": content}})
 
-    return StructuredLLMClient(
+    return OllamaProvider(
         base_url="http://localhost:11434",
         model="gemma4:e4b",
         transport=httpx.MockTransport(handler),
     )
 
 
-async def test_happy_path_extracts_ready_recipe(tmp_path: Path) -> None:
+async def test_happy_path_extracts_ready_recipe() -> None:
     recorded: list[dict[str, Any]] = []
     client = _ollama_sequence_client([json.dumps(_ready_recipe_dict())], recorded_bodies=recorded)
-    extractor = RecipeExtractor(make_settings(tmp_path, mock_extractor=False), llm_client=client)
+    extractor = RecipeExtractor(client)
 
     payload = await extractor.extract(_sample_evidence())
 
@@ -128,7 +128,7 @@ async def test_happy_path_extracts_ready_recipe(tmp_path: Path) -> None:
     assert compute_recipe_status(payload) == "ready"
 
 
-async def test_incomplete_recipe_maps_to_needs_review(tmp_path: Path) -> None:
+async def test_incomplete_recipe_maps_to_needs_review() -> None:
     incomplete = {
         "title": "Quick Chili Noodles",
         "summary": "Fast noodles with eyeballed sauce.",
@@ -166,7 +166,7 @@ async def test_incomplete_recipe_maps_to_needs_review(tmp_path: Path) -> None:
         "confidence": "low",
     }
     client = _ollama_sequence_client([json.dumps(incomplete)])
-    extractor = RecipeExtractor(make_settings(tmp_path, mock_extractor=False), llm_client=client)
+    extractor = RecipeExtractor(client)
 
     payload = await extractor.extract(_sample_evidence(title="Quick Chili Noodles"))
 
@@ -175,13 +175,13 @@ async def test_incomplete_recipe_maps_to_needs_review(tmp_path: Path) -> None:
     assert compute_recipe_status(payload) == "needs_review"
 
 
-async def test_validation_retry_recovers_from_malformed_json(tmp_path: Path) -> None:
+async def test_validation_retry_recovers_from_malformed_json() -> None:
     recorded: list[dict[str, Any]] = []
     client = _ollama_sequence_client(
         ['{"title": "Broken JSON",', json.dumps(_ready_recipe_dict())],
         recorded_bodies=recorded,
     )
-    extractor = RecipeExtractor(make_settings(tmp_path, mock_extractor=False), llm_client=client)
+    extractor = RecipeExtractor(client)
 
     payload = await extractor.extract(_sample_evidence())
 
@@ -212,7 +212,6 @@ async def test_validation_retry_recovers_from_malformed_json(tmp_path: Path) -> 
     ],
 )
 async def test_validation_retry_recovers_from_schema_error(
-    tmp_path: Path,
     bad_payload: dict[str, Any],
     expected_error_token: str,
 ) -> None:
@@ -221,7 +220,7 @@ async def test_validation_retry_recovers_from_schema_error(
         [json.dumps(bad_payload), json.dumps(_ready_recipe_dict())],
         recorded_bodies=recorded,
     )
-    extractor = RecipeExtractor(make_settings(tmp_path, mock_extractor=False), llm_client=client)
+    extractor = RecipeExtractor(client)
 
     payload = await extractor.extract(_sample_evidence())
 
@@ -231,10 +230,10 @@ async def test_validation_retry_recovers_from_schema_error(
     assert expected_error_token in recorded[1]["messages"][-1]["content"]
 
 
-async def test_validation_retry_raises_after_second_failure(tmp_path: Path) -> None:
+async def test_validation_retry_raises_after_second_failure() -> None:
     recorded: list[dict[str, Any]] = []
     client = _ollama_sequence_client(["not json at all", "still not json"], recorded_bodies=recorded)
-    extractor = RecipeExtractor(make_settings(tmp_path, mock_extractor=False), llm_client=client)
+    extractor = RecipeExtractor(client)
 
     with pytest.raises(LLMResponseError, match="2 attempts"):
         await extractor.extract(_sample_evidence())
@@ -242,7 +241,7 @@ async def test_validation_retry_raises_after_second_failure(tmp_path: Path) -> N
     assert len(recorded) == 2
 
 
-async def test_empty_evidence_fails_fast_without_calling_llm(tmp_path: Path) -> None:
+async def test_empty_evidence_fails_fast_without_calling_llm() -> None:
     called = False
 
     def handler(_: httpx.Request) -> httpx.Response:
@@ -250,12 +249,12 @@ async def test_empty_evidence_fails_fast_without_calling_llm(tmp_path: Path) -> 
         called = True
         return httpx.Response(200, json={"message": {"content": "{}"}})
 
-    client = StructuredLLMClient(
+    client = OllamaProvider(
         base_url="http://localhost:11434",
         model="gemma4:e4b",
         transport=httpx.MockTransport(handler),
     )
-    extractor = RecipeExtractor(make_settings(tmp_path, mock_extractor=False), llm_client=client)
+    extractor = RecipeExtractor(client)
 
     empty_evidence = _sample_evidence(title="  ", description="", transcript="\n", ocr_text="\t")
     with pytest.raises(UnusableContentError, match="no usable text"):
@@ -264,7 +263,7 @@ async def test_empty_evidence_fails_fast_without_calling_llm(tmp_path: Path) -> 
     assert called is False
 
 
-async def test_non_recipe_output_raises_unusable_in_one_attempt(tmp_path: Path) -> None:
+async def test_non_recipe_output_raises_unusable_in_one_attempt() -> None:
     recorded: list[dict[str, Any]] = []
     non_recipe = {
         "title": "Weekend Cat Zoomies",
@@ -277,7 +276,7 @@ async def test_non_recipe_output_raises_unusable_in_one_attempt(tmp_path: Path) 
         "confidence": "low",
     }
     client = _ollama_sequence_client([json.dumps(non_recipe)], recorded_bodies=recorded)
-    extractor = RecipeExtractor(make_settings(tmp_path, mock_extractor=False), llm_client=client)
+    extractor = RecipeExtractor(client)
 
     with pytest.raises(UnusableContentError, match="pet, not a cooking recipe"):
         await extractor.extract(
@@ -292,7 +291,7 @@ async def test_non_recipe_output_raises_unusable_in_one_attempt(tmp_path: Path) 
     assert len(recorded) == 1
 
 
-async def test_defensive_normalization_maps_aliases_trims_and_renumbers_steps(tmp_path: Path) -> None:
+async def test_defensive_normalization_maps_aliases_trims_and_renumbers_steps() -> None:
     quirky = {
         "title": "  Crispy Garlic Butter Pasta  ",
         "summary": "  Rich weeknight pasta. ",
@@ -338,7 +337,7 @@ async def test_defensive_normalization_maps_aliases_trims_and_renumbers_steps(tm
         "confidence": " High ",
     }
     client = _ollama_sequence_client([json.dumps(quirky)])
-    extractor = RecipeExtractor(make_settings(tmp_path, mock_extractor=False), llm_client=client)
+    extractor = RecipeExtractor(client)
 
     payload = await extractor.extract(_sample_evidence())
 
@@ -371,9 +370,9 @@ async def test_api_end_to_end_with_mock_adapter_and_real_extractor(
 ) -> None:
     def llm_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
+        assert request.headers["authorization"] == "Bearer test-key"
         if openai_compatible:
             assert request.url.path == "/v1/chat/completions"
-            assert request.headers["authorization"] == "Bearer test-key"
             schema = body["response_format"]["json_schema"]["schema"]
         else:
             assert request.url.path == "/api/chat"
@@ -415,18 +414,16 @@ async def test_api_end_to_end_with_mock_adapter_and_real_extractor(
         return httpx.Response(200, json={"choices": [reply]} if openai_compatible else reply)
 
     mock_transport = httpx.MockTransport(llm_handler)
-    original_from_settings = StructuredLLMClient.from_settings
-
-    def patched_from_settings(cls: type[StructuredLLMClient], settings: Any, **kwargs: Any) -> StructuredLLMClient:
-        kwargs.setdefault("transport", mock_transport)
-        return original_from_settings(settings, **kwargs)
-
-    monkeypatch.setattr(StructuredLLMClient, "from_settings", classmethod(patched_from_settings))
+    monkeypatch.setattr(
+        "engine.extractors.registry.build_llm_provider",
+        lambda settings: build_llm_provider(settings, transport=mock_transport),
+    )
 
     settings = make_settings(
         tmp_path,
         mock_extraction=False,
-        llm_api_key="test-key" if openai_compatible else "",
+        llm_provider="openai_compatible" if openai_compatible else "ollama",
+        llm_api_key="test-key",
         mock_adapter=True,
         mock_extractor=False,
     )

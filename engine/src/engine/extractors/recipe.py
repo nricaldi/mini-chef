@@ -6,10 +6,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from engine.config import Settings
 from engine.extractors.base import UnusableContentError
 from engine.extractors.validation import is_usable_recipe
-from engine.llm import LLMResponseError, StructuredLLMClient
+from engine.llm import LLMResponseError, LLMProvider
 from engine.models import EvidenceRecord, RecipePayload, TargetType
 
 _SCHEMA_NAME = "recipe_payload"
@@ -252,17 +251,12 @@ def _parse_and_validate_payload(raw_text: str) -> tuple[RecipePayload | None, st
 
 
 class RecipeExtractor:
-    """Extract a validated RecipePayload from EvidenceRecord via StructuredLLMClient."""
+    """Extract a validated RecipePayload from EvidenceRecord via LLMProvider."""
 
     target_type: TargetType = "recipe"
 
-    def __init__(
-        self,
-        settings: Settings,
-        *,
-        llm_client: StructuredLLMClient | None = None,
-    ) -> None:
-        self._llm_client = llm_client or StructuredLLMClient.from_settings(settings)
+    def __init__(self, provider: LLMProvider) -> None:
+        self._provider = provider
         self._json_schema = _build_recipe_json_schema()
 
     async def extract(self, evidence: EvidenceRecord) -> RecipePayload:
@@ -280,7 +274,7 @@ class RecipeExtractor:
         payload: RecipePayload | None = None
 
         for attempt in range(1, _MAX_ATTEMPTS + 1):
-            raw_output = await self._llm_client.complete_json(
+            raw_output = await self._provider.complete_json(
                 messages,
                 json_schema=self._json_schema,
                 schema_name=_SCHEMA_NAME,

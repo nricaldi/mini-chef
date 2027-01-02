@@ -1,4 +1,4 @@
-"""Unit tests for stage mock config and StructuredLLMClient."""
+"""Unit tests for stage mock config and structured LLM providers."""
 
 import json
 from pathlib import Path
@@ -16,7 +16,8 @@ from engine.extractors.registry import ExtractorRegistry
 from engine.llm import (
     LLMConnectionError,
     LLMResponseError,
-    StructuredLLMClient,
+    OllamaProvider,
+    OpenAICompatibleProvider,
     strip_markdown_fences,
 )
 from engine.models import RecipePayload
@@ -72,7 +73,7 @@ async def test_ollama_api_chat_request_and_response() -> None:
             json={"message": {"role": "assistant", "content": '{"title": "Soup"}'}},
         )
 
-    client = StructuredLLMClient(
+    client = OllamaProvider(
         base_url="http://homelab.local:11434/",
         model="gemma4:e4b",
         transport=httpx.MockTransport(handler),
@@ -122,7 +123,7 @@ async def test_openai_compat_with_api_key_appends_v1_and_sets_bearer_and_strict_
             },
         )
 
-    client = StructuredLLMClient(
+    client = OpenAICompatibleProvider(
         base_url="https://api.example.com",
         model="gpt-4o-mini",
         api_key="sk-secret-value-123",
@@ -184,7 +185,7 @@ async def test_strict_openai_schema_preserves_property_and_def_named_default() -
             json={"choices": [{"message": {"content": '{"default": "ok"}'}}]},
         )
 
-    client = StructuredLLMClient(
+    client = OpenAICompatibleProvider(
         base_url="https://api.example.com/v1",
         model="gpt-4o-mini",
         api_key="sk-test",
@@ -211,7 +212,7 @@ async def test_openai_compat_v1_base_url_without_api_key_omits_auth_header() -> 
             json={"choices": [{"message": {"content": '{"ok": true}'}}]},
         )
 
-    client = StructuredLLMClient(
+    client = OpenAICompatibleProvider(
         base_url="http://localhost:11434/v1/",
         model="gemma4:e4b",
         transport=httpx.MockTransport(handler),
@@ -247,7 +248,7 @@ async def test_complete_json_strips_markdown_fences_from_provider_response() -> 
             json={"message": {"content": '```json\n{"title": "Tacos"}\n```'}},
         )
 
-    client = StructuredLLMClient(
+    client = OllamaProvider(
         base_url="http://localhost:11434",
         model="gemma4:e4b",
         transport=httpx.MockTransport(handler),
@@ -263,13 +264,13 @@ async def test_timeout_and_connection_errors_raise_llm_connection_error() -> Non
     def timeout_handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out", request=request)
 
-    timeout_client = StructuredLLMClient(
+    timeout_client = OllamaProvider(
         base_url="http://localhost:11434",
         model="gemma4:e4b",
         timeout_seconds=12.5,
         transport=httpx.MockTransport(timeout_handler),
     )
-    with pytest.raises(LLMConnectionError, match=r"timed out after 12.5s .*Ollama /api/chat, ReadTimeout"):
+    with pytest.raises(LLMConnectionError, match=r"timed out after 12.5s .*/api/chat, ReadTimeout"):
         await timeout_client.complete_json(
             [{"role": "user", "content": "hi"}],
             json_schema={"type": "object"},
@@ -280,7 +281,7 @@ async def test_timeout_and_connection_errors_raise_llm_connection_error() -> Non
     def connect_handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError(f"failed with {secret}", request=request)
 
-    connect_client = StructuredLLMClient(
+    connect_client = OpenAICompatibleProvider(
         base_url="https://api.example.com/v1",
         model="gpt-4o-mini",
         api_key=secret,
@@ -301,7 +302,7 @@ async def test_http_error_and_invalid_envelope_raise_llm_response_error_without_
     def error_handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(401, text=f"Invalid API key provided: {secret}")
 
-    client = StructuredLLMClient(
+    client = OpenAICompatibleProvider(
         base_url="https://api.example.com/v1",
         model="gpt-4o-mini",
         api_key=secret,
@@ -314,7 +315,7 @@ async def test_http_error_and_invalid_envelope_raise_llm_response_error_without_
         )
     assert secret not in str(exc_info.value)
 
-    empty_client = StructuredLLMClient(
+    empty_client = OllamaProvider(
         base_url="http://localhost:11434",
         model="gemma4:e4b",
         transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"message": {"content": "   "}})),
@@ -325,7 +326,7 @@ async def test_http_error_and_invalid_envelope_raise_llm_response_error_without_
             json_schema={"type": "object"},
         )
 
-    non_json_client = StructuredLLMClient(
+    non_json_client = OllamaProvider(
         base_url="http://localhost:11434",
         model="gemma4:e4b",
         transport=httpx.MockTransport(lambda _: httpx.Response(200, text="<html>bad gateway</html>")),

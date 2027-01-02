@@ -1,11 +1,12 @@
 """Provider-agnostic async client for structured JSON LLM completions."""
 
+from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from copy import deepcopy
 import json
 import math
 import re
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
@@ -97,8 +98,35 @@ def _extract_text_content(content: Any) -> str | None:
     return None
 
 
-class StructuredLLMClient:
-    """Async structured JSON client supporting native Ollama and OpenAI-compatible APIs."""
+class LLMProvider(Protocol):
+    async def complete_json(
+        self,
+        messages: Sequence[dict[str, str]],
+        *,
+        json_schema: dict[str, Any],
+        schema_name: str = "response",
+    ) -> str: ...
+
+
+def _schema_messages(
+    messages: Sequence[dict[str, str]], schema: dict[str, Any]
+) -> list[dict[str, str]]:
+    # Constrained decoding can enforce a grammar without showing it to the model.
+    # Keep the prompt in sync with the wire schema, including strict required fields.
+    instruction = (
+        "Return one compact JSON object matching this schema, without extra whitespace:\n"
+        + json.dumps(schema, separators=(",", ":"))
+    )
+    msg_list = [dict(message) for message in messages]
+    if msg_list and msg_list[0]["role"] == "system":
+        msg_list[0]["content"] += "\n\n" + instruction
+    else:
+        msg_list.insert(0, {"role": "system", "content": instruction})
+    return msg_list
+
+
+class _HTTPProvider(ABC):
+    route: str
 
     def __init__(
         self,
@@ -112,124 +140,50 @@ class StructuredLLMClient:
         self._base_url = base_url.strip().rstrip("/")
         self._model = model.strip()
         self._api_key = api_key.strip()
+        try:
+            url = httpx.URL(self._base_url)
+        except httpx.InvalidURL:
+            raise ValueError("Invalid LLM_BASE_URL.") from None
+        if (
+            url.scheme not in ("http", "https")
+            or not url.host
+            or "%" in url.host
+            or (url.port is not None and not 0 < url.port <= 65535)
+            or url.userinfo
+            or "?" in self._base_url
+            or "#" in self._base_url
+        ):
+            raise ValueError("LLM_BASE_URL must be an HTTP(S) base URL without credentials, query or fragment.")
+        if not self._model:
+            raise ValueError("LLM_MODEL must not be empty.")
         timeout = float(timeout_seconds)
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout_seconds must be a positive finite number.")
         self._timeout_seconds = timeout
         self._transport = transport
+        self._endpoint = self._endpoint_url(self._base_url)
 
-    @classmethod
-    def from_settings(
-        cls,
-        settings: Settings,
-        *,
-        transport: httpx.AsyncBaseTransport | None = None,
-    ) -> "StructuredLLMClient":
-        return cls(
-            base_url=settings.llm_base_url,
-            model=settings.llm_model,
-            api_key=settings.llm_api_key,
-            timeout_seconds=settings.llm_timeout_seconds,
-            transport=transport,
-        )
-
-    @property
-    def base_url(self) -> str:
-        return self._base_url
-
-    @property
-    def model(self) -> str:
-        return self._model
-
-    @property
-    def is_openai_compatible(self) -> bool:
-        return bool(self._api_key) or self._base_url.endswith("/v1")
-
-    @property
-    def endpoint_url(self) -> str:
-        if self.is_openai_compatible:
-            if self._base_url.endswith("/v1"):
-                return f"{self._base_url}/chat/completions"
-            return f"{self._base_url}/v1/chat/completions"
-        return f"{self._base_url}/api/chat"
-
-    def __repr__(self) -> str:
-        return (
-            f"StructuredLLMClient(base_url={self._base_url!r}, model={self._model!r}, "
-            f"openai_compatible={self.is_openai_compatible}, api_key_set={bool(self._api_key)})"
-        )
+    @abstractmethod
+    def _endpoint_url(self, base_url: str) -> str: ...
 
     def _redact_secret(self, text: str) -> str:
         if not self._api_key:
             return text
         return text.replace(self._api_key, "[REDACTED]")
 
-    def _build_request(
-        self,
-        messages: Sequence[dict[str, str]],
-        *,
-        json_schema: dict[str, Any],
-        schema_name: str,
-    ) -> tuple[str, dict[str, str], dict[str, Any]]:
-        headers = {"Content-Type": "application/json"}
-        schema = _to_strict_openai_schema(json_schema) if self.is_openai_compatible else json_schema
-        # Constrained decoding can enforce a grammar without showing it to the model.
-        # Keep the prompt in sync with the wire schema, including strict required fields.
-        instruction = (
-            "Return one compact JSON object matching this schema, without extra whitespace:\n"
-            + json.dumps(schema, separators=(",", ":"))
-        )
-        msg_list = [dict(message) for message in messages]
-        if msg_list and msg_list[0]["role"] == "system":
-            msg_list[0]["content"] += "\n\n" + instruction
-        else:
-            msg_list.insert(0, {"role": "system", "content": instruction})
+    @abstractmethod
+    def _payload(
+        self, messages: Sequence[dict[str, str]], schema: dict[str, Any], name: str
+    ) -> dict[str, Any]: ...
 
-        if self.is_openai_compatible:
-            if self._api_key:
-                headers["Authorization"] = f"Bearer {self._api_key}"
-            payload: dict[str, Any] = {
-                "model": self._model,
-                "messages": msg_list,
-                "temperature": 0,
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": schema_name,
-                        "strict": True,
-                        "schema": schema,
-                    },
-                },
-            }
-            return self.endpoint_url, headers, payload
-
-        payload = {
-            "model": self._model,
-            "messages": msg_list,
-            "format": schema,
-            "stream": False,
-            "options": {"temperature": 0},
-        }
-        return self.endpoint_url, headers, payload
+    @abstractmethod
+    def _message(self, data: dict[str, Any]) -> Any: ...
 
     def _parse_response_content(self, data: Any) -> str:
         if not isinstance(data, dict):
             raise LLMResponseError("LLM response envelope must be a JSON object.")
-
-        raw_content: Any = None
-        if self.is_openai_compatible:
-            choices = data.get("choices")
-            if isinstance(choices, list) and choices:
-                first = choices[0]
-                if isinstance(first, dict):
-                    message = first.get("message")
-                    if isinstance(message, dict):
-                        raw_content = message.get("content")
-        else:
-            message = data.get("message")
-            if isinstance(message, dict):
-                raw_content = message.get("content")
-
+        message = self._message(data)
+        raw_content = message.get("content") if isinstance(message, dict) else None
         text = _extract_text_content(raw_content)
         if text is None or not text.strip():
             raise LLMResponseError("LLM response did not contain message content.")
@@ -247,16 +201,10 @@ class StructuredLLMClient:
         schema_name: str = "response",
     ) -> str:
         """Send chat messages requesting JSON matching json_schema and return cleaned content."""
-        if not self._base_url:
-            raise LLMError("LLM base URL must not be empty.")
-        if not self._model:
-            raise LLMError("LLM model must not be empty.")
-
-        endpoint, headers, payload = self._build_request(
-            messages,
-            json_schema=json_schema,
-            schema_name=schema_name,
-        )
+        headers = {}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        payload = self._payload(messages, json_schema, schema_name)
 
         try:
             async with httpx.AsyncClient(
@@ -264,15 +212,14 @@ class StructuredLLMClient:
                 transport=self._transport,
             ) as client:
                 response = await client.post(
-                    endpoint,
+                    self._endpoint,
                     headers=headers,
                     json=payload,
                 )
         except httpx.TimeoutException as exc:
-            route = "OpenAI-compatible chat/completions" if self.is_openai_compatible else "Ollama /api/chat"
             raise LLMConnectionError(
                 f"LLM request timed out after {self._timeout_seconds:g}s "
-                f"({route}, {type(exc).__name__})."
+                f"({self.route}, {type(exc).__name__})."
             ) from exc
         except httpx.HTTPError as exc:
             detail = self._redact_secret(str(exc)).strip() or exc.__class__.__name__
@@ -294,3 +241,66 @@ class StructuredLLMClient:
             raise LLMResponseError("LLM endpoint returned invalid JSON.") from exc
 
         return self._parse_response_content(envelope)
+
+
+class OllamaProvider(_HTTPProvider):
+    route = "/api/chat"
+
+    def _endpoint_url(self, base_url: str) -> str:
+        if base_url.endswith("/v1"):
+            raise ValueError("Remove /v1 from LLM_BASE_URL or set LLM_PROVIDER=openai_compatible.")
+        return base_url + self.route
+
+    def _payload(
+        self, messages: Sequence[dict[str, str]], schema: dict[str, Any], name: str
+    ) -> dict[str, Any]:
+        return {
+            "model": self._model,
+            "messages": _schema_messages(messages, schema),
+            "format": schema,
+            "stream": False,
+            "options": {"temperature": 0},
+        }
+
+    def _message(self, data: dict[str, Any]) -> Any:
+        return data.get("message")
+
+
+class OpenAICompatibleProvider(_HTTPProvider):
+    route = "/v1/chat/completions"
+
+    def _endpoint_url(self, base_url: str) -> str:
+        return base_url.removesuffix("/v1") + self.route
+
+    def _payload(
+        self, messages: Sequence[dict[str, str]], schema: dict[str, Any], name: str
+    ) -> dict[str, Any]:
+        strict = _to_strict_openai_schema(schema)
+        return {
+            "model": self._model,
+            "messages": _schema_messages(messages, strict),
+            "temperature": 0,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": name, "strict": True, "schema": strict},
+            },
+        }
+
+    def _message(self, data: dict[str, Any]) -> Any:
+        choices = data.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            return choices[0].get("message")
+        return None
+
+
+def build_llm_provider(
+    settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None
+) -> LLMProvider:
+    provider = OllamaProvider if settings.llm_provider == "ollama" else OpenAICompatibleProvider
+    return provider(
+        base_url=settings.llm_base_url,
+        model=settings.llm_model,
+        api_key=settings.llm_api_key,
+        timeout_seconds=settings.llm_timeout_seconds,
+        transport=transport,
+    )

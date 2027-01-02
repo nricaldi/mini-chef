@@ -1,6 +1,7 @@
 """Environment-backed configuration for the Mini Chef ingestion engine."""
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -15,9 +16,10 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    llm_provider: Literal["ollama", "openai_compatible"] = "ollama"
     llm_base_url: str = "http://localhost:11434"
     llm_model: str = "gemma4:e4b"
-    llm_api_key: str = ""
+    llm_api_key: str = Field(default="", repr=False)
     llm_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     api_keys: str = ""
     data_dir: Path = Path("./data")

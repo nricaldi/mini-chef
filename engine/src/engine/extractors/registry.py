@@ -6,6 +6,7 @@ from engine.config import Settings
 from engine.extractors.base import Extractor
 from engine.extractors.mock_recipe import MockRecipeExtractor
 from engine.extractors.recipe import RecipeExtractor
+from engine.llm import build_llm_provider
 from engine.models import TargetType
 
 
@@ -27,4 +28,4 @@ class ExtractorRegistry:
     def from_settings(cls, settings: Settings) -> "ExtractorRegistry":
         if settings.use_mock_extractor:
             return cls([MockRecipeExtractor()])
-        return cls([RecipeExtractor(settings)])
+        return cls([RecipeExtractor(build_llm_provider(settings))])
