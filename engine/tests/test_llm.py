@@ -18,6 +18,7 @@ from engine.llm import (
     LLMResponseError,
     OllamaProvider,
     OpenAICompatibleProvider,
+    build_llm_provider,
     strip_markdown_fences,
 )
 from engine.models import RecipePayload
@@ -58,6 +59,33 @@ def test_stage_mock_settings_override_and_empty_string_fallback(tmp_path: Path) 
 
     all_mock = Settings(_env_file=None, data_dir=tmp_path, mock_extraction=False, mock_extractor=True)
     assert isinstance(ExtractorRegistry.from_settings(all_mock).get("recipe"), MockRecipeExtractor)
+
+
+def test_provider_selection_is_independent_of_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(_env_file=None, llm_api_key="test-key")
+    assert isinstance(build_llm_provider(settings), OllamaProvider)
+    monkeypatch.setenv("LLM_PROVIDER", "openai_compatible")
+    assert isinstance(build_llm_provider(Settings(_env_file=None)), OpenAICompatibleProvider)
+    monkeypatch.setenv("LLM_PROVIDER", "typo")
+    with pytest.raises(ValueError, match="llm_provider"):
+        Settings(_env_file=None)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"llm_base_url": "localhost:11434"}, "LLM_BASE_URL"),
+        ({"llm_base_url": "http://localhost:11434/v1/"}, "LLM_PROVIDER=openai_compatible"),
+        ({"llm_base_url": "https://bad host"}, "LLM_BASE_URL"),
+        ({"llm_model": " "}, "LLM_MODEL"),
+    ],
+)
+def test_invalid_provider_settings_fail_when_building_real_extractor(
+    overrides: dict[str, str], error: str
+) -> None:
+    settings = Settings(_env_file=None, mock_extractor=False, **overrides)
+    with pytest.raises(ValueError, match=error):
+        ExtractorRegistry.from_settings(settings)
 
 
 async def test_ollama_api_chat_request_and_response() -> None:
