@@ -1,7 +1,9 @@
 """Environment-backed configuration for the Mini Chef ingestion engine."""
 
 from pathlib import Path
+from typing import Literal
 
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,14 +16,33 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    llm_provider: Literal["ollama", "openai_compatible"] = "ollama"
     llm_base_url: str = "http://localhost:11434"
     llm_model: str = "gemma4:e4b"
-    llm_api_key: str = ""
+    llm_api_key: str = Field(default="", repr=False)
+    llm_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     api_keys: str = ""
     data_dir: Path = Path("./data")
     mock_extraction: bool = True
+    mock_adapter: bool | None = None
+    mock_extractor: bool | None = None
     static_dir: str = ""
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    @field_validator("mock_adapter", "mock_extractor", mode="before")
+    @classmethod
+    def _empty_string_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @property
+    def use_mock_adapter(self) -> bool:
+        return self.mock_extraction if self.mock_adapter is None else self.mock_adapter
+
+    @property
+    def use_mock_extractor(self) -> bool:
+        return self.mock_extraction if self.mock_extractor is None else self.mock_extractor
 
     @property
     def db_path(self) -> Path:

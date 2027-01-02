@@ -30,7 +30,8 @@ class _UnconfiguredInstagramAdapter:
         on_stage: StageCallback,
     ) -> EvidenceRecord:
         raise MediaFetchError(
-            "Real InstagramReelAdapter is not installed. Set MOCK_EXTRACTION=1 or install engine.adapters.instagram."
+            "Real InstagramReelAdapter is not installed. "
+            "Set MOCK_ADAPTER=1 (or MOCK_EXTRACTION=1) or install engine.adapters.instagram."
         )
 
 
@@ -51,7 +52,7 @@ class AdapterRouter:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "AdapterRouter":
-        if settings.mock_extraction:
+        if settings.use_mock_adapter:
             return cls([MockInstagramAdapter()])
         try:
             from engine.adapters.instagram import InstagramReelAdapter  # type: ignore[import-not-found]
